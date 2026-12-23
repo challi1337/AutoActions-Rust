@@ -1,19 +1,83 @@
 //! Resolution / refresh rate via EnumDisplayDevices + ChangeDisplaySettingsEx,
 //! mirroring `DisplayManagerBase.ChangeDisplaySetting` (CDS_UPDATEREGISTRY).
 
+use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::{LazyLock, Mutex};
 use windows_sys::Win32::Foundation::FALSE;
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsExW, CDS_UPDATEREGISTRY,
     DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
 
 pub struct DisplayInfo {
     pub device_name: String, // e.g. \\.\DISPLAY1
     pub width: u32,
     pub height: u32,
     pub refresh_rate: u32,
+}
+
+/// One driver-supported mode for a device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+    pub bits_per_pel: u32,
+}
+
+static MODES_CACHE: LazyLock<Mutex<HashMap<String, Vec<DisplayMode>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// All driver-supported modes for `device_name`, cached per device.
+/// Sorted largest resolution first, then highest refresh, then bpp.
+pub fn enumerate_modes(device_name: &str) -> Vec<DisplayMode> {
+    if let Ok(cache) = MODES_CACHE.lock() {
+        if let Some(modes) = cache.get(device_name) {
+            return modes.clone();
+        }
+    }
+    let modes = enumerate_modes_uncached(device_name);
+    if let Ok(mut cache) = MODES_CACHE.lock() {
+        cache.insert(device_name.to_string(), modes.clone());
+    }
+    modes
+}
+
+fn enumerate_modes_uncached(device_name: &str) -> Vec<DisplayMode> {
+    let wide: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    while idx < 10_000 {
+        unsafe {
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsExW(wide.as_ptr(), idx, &mut mode, 0) == FALSE {
+                break;
+            }
+            if mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0 {
+                out.push(DisplayMode {
+                    width: mode.dmPelsWidth,
+                    height: mode.dmPelsHeight,
+                    refresh_rate: mode.dmDisplayFrequency,
+                    bits_per_pel: mode.dmBitsPerPel,
+                });
+            }
+        }
+        idx += 1;
+    }
+    out.sort_by(|a, b| {
+        b.width
+            .cmp(&a.width)
+            .then(b.height.cmp(&a.height))
+            .then(b.refresh_rate.cmp(&a.refresh_rate))
+            .then(b.bits_per_pel.cmp(&a.bits_per_pel))
+    });
+    out.dedup();
+    out
 }
 
 fn wide_to_string(buf: &[u16]) -> String {
@@ -60,35 +124,12 @@ pub fn list_displays() -> Vec<DisplayInfo> {
     out
 }
 
-/// Map a config UID (targetMode.id) to a GDI device name (\\.\DISPLAYn) via
-/// monitorDevicePath <-> EDD_GET_DEVICE_INTERFACE_NAME. None if unmapped.
+/// Map a config UID (targetMode.id) to a GDI device name (\\.\DISPLAYn)
+/// via DISPLAYCONFIG_DEVICE_INFO_SOURCE_NAME. None if unmapped.
 pub fn device_name_for_uid(uid: u32) -> Option<String> {
     let paths = crate::hdr::enumerate_paths().ok()?;
     let path = paths.iter().find(|p| p.target_id == uid)?;
-    let mut idx = 0u32;
-    loop {
-        unsafe {
-            let mut dev: DISPLAY_DEVICEW = std::mem::zeroed();
-            dev.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-            if EnumDisplayDevicesW(std::ptr::null(), idx, &mut dev, 0) == FALSE {
-                return None;
-            }
-            idx += 1;
-            let mut iface: DISPLAY_DEVICEW = std::mem::zeroed();
-            iface.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-            if EnumDisplayDevicesW(
-                dev.DeviceName.as_ptr(),
-                0,
-                &mut iface,
-                EDD_GET_DEVICE_INTERFACE_NAME,
-            ) != FALSE
-                && wide_to_string(&iface.DeviceString)
-                    .eq_ignore_ascii_case(&path.monitor_device_path)
-            {
-                return Some(wide_to_string(&dev.DeviceName));
-            }
-        }
-    }
+    crate::hdr::source_device_name(&path.adapter_id, path.source_id)
 }
 /// Returns DISP_CHANGE_* code (0 = DISP_CHANGE_SUCCESSFUL).
 pub fn set_mode(

@@ -34,6 +34,7 @@ extern "system" {
 pub const QDC_ALL_PATHS: QUERY_DISPLAY_CONFIG_FLAGS = 2;
 pub const ALL_DISPLAYS_UID: u32 = u32::MAX;
 const DEVICE_INFO_HDR_TYPE: i32 = 16; // DISPLAYCONFIG_DEVICE_INFO_HDR (SET_HDR_STATE)
+const DEVICE_INFO_SOURCE_NAME_TYPE: i32 = 1; // DISPLAYCONFIG_DEVICE_INFO_SOURCE_NAME
 const DEVICE_INFO_TARGET_NAME_TYPE: i32 = 2; // DISPLAYCONFIG_DEVICE_INFO_TARGET_NAME
 const DEVICE_INFO_GET_ADVANCED_COLOR_INFO: i32 = 15; // Windows 11 24H2+
                                                      // Old type 9 is `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO`; its bitfield
@@ -207,6 +208,41 @@ fn target_device_info(adapter: &LUID, id: u32) -> TargetDeviceInfo {
         }
     }
     TargetDeviceInfo::default()
+}
+
+/// DISPLAYCONFIG_SOURCE_DEVICE_NAME (type 1, size 0x54): header + GDI
+/// device name for a source. `EnumDisplayDevicesW` cannot reliably map a
+/// DisplayConfig target to `\\.\DISPLAYn` on this driver, so this is the
+/// authoritative source -> GDI name lookup.
+#[repr(C)]
+struct SourceDeviceName {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    view_gdi_device_name: [u16; 32], // CCHDEVICENAME
+}
+
+/// GDI device name (`\\.\DISPLAYn`) for an adapter LUID + source id.
+pub fn source_device_name(adapter: &Luid, source_id: u32) -> Option<String> {
+    unsafe {
+        let mut name: SourceDeviceName = std::mem::zeroed();
+        name.header.r#type = DEVICE_INFO_SOURCE_NAME_TYPE;
+        name.header.size = size_of::<SourceDeviceName>() as u32;
+        name.header.adapterId = LUID {
+            HighPart: adapter.0,
+            LowPart: adapter.1,
+        };
+        name.header.id = source_id;
+        if DisplayConfigGetDeviceInfo(
+            &name as *const _ as *const DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            &mut name as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        ) == 0
+        {
+            let s = wide_to_string(&name.view_gdi_device_name);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 /// Human-readable port type for a DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY value.

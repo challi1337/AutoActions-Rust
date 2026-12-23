@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{autostart, config, display, hdr, watcher};
+use crate::{audio, autostart, config, display, hdr, watcher};
 
 const PURPLE: Color32 = Color32::from_rgb(0x9d, 0x6b, 0xff);
 const PURPLE_DARK: Color32 = Color32::from_rgb(0x6d, 0x4a, 0xc2);
@@ -29,6 +29,7 @@ enum Tab {
     Settings,
 }
 
+#[derive(Clone)]
 struct DisplayRow {
     uid: u32,
     device_name: String, // \\.\DISPLAYn
@@ -93,6 +94,9 @@ struct App {
     last_running_refresh: f64, // ctx input time of the last process snapshot
     displays: Vec<DisplayRow>,
     refresh_displays: bool,
+    audio_playback: Vec<(String, String, String)>, // (guid, friendly name, device id)
+    audio_record: Vec<(String, String, String)>,
+    audio_loaded: bool,
 }
 
 static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +150,29 @@ fn set_u32(v: &mut Value, key: &str, n: u32) {
     }
 }
 
+fn get_u32(v: &Value, key: &str) -> u32 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0) as u32
+}
+
+/// Resolution as (w, h) from "w, h" string or {Width, Height} object.
+fn get_resolution(v: &Value) -> (u32, u32) {
+    match v.get("Resolution") {
+        Some(Value::String(s)) => {
+            let mut it = s.split(',').filter_map(|p| p.trim().parse::<u32>().ok());
+            (it.next().unwrap_or(0), it.next().unwrap_or(0))
+        }
+        Some(o) => (
+            o.get("Width").and_then(Value::as_u64).unwrap_or(0) as u32,
+            o.get("Height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        ),
+        None => (0, 0),
+    }
+}
+
+fn set_resolution(v: &mut Value, w: u32, h: u32) {
+    set_str(v, "Resolution", &format!("{w}, {h}"));
+}
+
 fn short_type(v: &Value) -> String {
     get_str(v, "$type")
         .split(',')
@@ -155,6 +182,517 @@ fn short_type(v: &Value) -> String {
         .next()
         .unwrap_or("")
         .to_string()
+}
+
+/// Single DisplayAction editor for one event (at most one per event in
+/// practice; extras are left untouched). Returns true if removed.
+fn display_editor(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Value>,
+    event_key: &str,
+    displays: &[DisplayRow],
+    dirty: &mut bool,
+) -> bool {
+    let idx = actions
+        .iter()
+        .position(|a| short_type(a) == "DisplayAction");
+    let Some(idx) = idx else {
+        if ui
+            .button("Add display action")
+            .on_hover_text("HDR, resolution, refresh rate, color depth")
+            .clicked()
+        {
+            actions.push(json!({
+                "$type": "AutoActions.Profiles.Actions.DisplayAction, AutoActions",
+                "DisplayUID": displays.first().map(|d| d.uid).unwrap_or(0),
+                "ChangeHDR": true,
+                "EnableHDR": event_key == "ApplicationStarted",
+                "ChangeResolution": false,
+                "Resolution": "1920, 1080",
+                "ChangeRefreshRate": false,
+                "RefreshRate": 60,
+                "ChangeColorDepth": false,
+                "ColorDepth": 0
+            }));
+            *dirty = true;
+        }
+        return false;
+    };
+    let action = &mut actions[idx];
+    let mut removed = false;
+    ui.horizontal(|ui| {
+        let mut change_hdr = action
+            .get("ChangeHDR")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ui.checkbox(&mut change_hdr, "Change HDR").changed() {
+            set_bool(action, "ChangeHDR", change_hdr);
+            *dirty = true;
+        }
+        let mut enable = action
+            .get("EnableHDR")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let enable_label = if enable { "HDR on" } else { "HDR off" };
+        if ui.checkbox(&mut enable, enable_label).changed() {
+            set_bool(action, "EnableHDR", enable);
+            *dirty = true;
+        }
+        let uid = get_u32(action, "DisplayUID");
+        let mut chosen = uid;
+        let selected = displays
+            .iter()
+            .find(|d| d.uid == uid)
+            .map(|d| d.label())
+            .unwrap_or_else(|| format!("UID {uid}"));
+        ComboBox::new(("display", event_key), "display")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for d in displays {
+                    ui.selectable_value(
+                        &mut chosen,
+                        d.uid,
+                        format!("{} — {}", d.label(), d.detail()),
+                    );
+                }
+                ui.selectable_value(&mut chosen, hdr::ALL_DISPLAYS_UID, "All displays");
+            });
+        if chosen != uid {
+            set_u32(action, "DisplayUID", chosen);
+            *dirty = true;
+        }
+        if ui
+            .button(RichText::new("×").color(RED))
+            .on_hover_text("Remove display action")
+            .clicked()
+        {
+            *dirty = true;
+            removed = true;
+        }
+    });
+    if removed {
+        actions.remove(idx);
+        return true;
+    }
+    // Modes for the display currently selected (after any change above).
+    let modes: Vec<display::DisplayMode> = displays
+        .iter()
+        .find(|d| d.uid == get_u32(action, "DisplayUID") && !d.device_name.is_empty())
+        .map(|d| display::enumerate_modes(&d.device_name))
+        .unwrap_or_default();
+    let has_modes = !modes.is_empty();
+    ui.horizontal(|ui| {
+        let mut change_res = action
+            .get("ChangeResolution")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ui.checkbox(&mut change_res, "Resolution").changed() {
+            set_bool(action, "ChangeResolution", change_res);
+            *dirty = true;
+        }
+        let (mut w, mut h) = get_resolution(action);
+        let mut res_changed = false;
+        ui.add_enabled_ui(change_res, |ui| {
+            if has_modes {
+                let mut resolutions: Vec<(u32, u32)> =
+                    modes.iter().map(|m| (m.width, m.height)).collect();
+                resolutions.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+                resolutions.dedup();
+                if w > 0 && h > 0 && !resolutions.contains(&(w, h)) {
+                    resolutions.insert(0, (w, h));
+                }
+                let mut chosen_res = (w, h);
+                ComboBox::new(("resolution", event_key), "resolution")
+                    .selected_text(format!("{w} × {h}"))
+                    .show_ui(ui, |ui| {
+                        for r in resolutions {
+                            ui.selectable_value(&mut chosen_res, r, format!("{} × {}", r.0, r.1));
+                        }
+                    });
+                if chosen_res != (w, h) {
+                    set_resolution(action, chosen_res.0, chosen_res.1);
+                    w = chosen_res.0;
+                    h = chosen_res.1;
+                    res_changed = true;
+                }
+            } else if ui.add(egui::DragValue::new(&mut w).suffix(" ×")).changed()
+                || ui.add(egui::DragValue::new(&mut h)).changed()
+            {
+                set_resolution(action, w, h);
+                res_changed = true;
+            }
+        });
+        if res_changed {
+            *dirty = true;
+        }
+        let mut change_rr = action
+            .get("ChangeRefreshRate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ui.checkbox(&mut change_rr, "Refresh").changed() {
+            set_bool(action, "ChangeRefreshRate", change_rr);
+            *dirty = true;
+        }
+        let mut rr = get_u32(action, "RefreshRate");
+        ui.add_enabled_ui(change_rr, |ui| {
+            if has_modes {
+                let mut rates: Vec<u32> = modes
+                    .iter()
+                    .filter(|m| m.width == w && m.height == h && m.refresh_rate > 0)
+                    .map(|m| m.refresh_rate)
+                    .collect();
+                if rates.is_empty() {
+                    rates = modes
+                        .iter()
+                        .filter(|m| m.refresh_rate > 0)
+                        .map(|m| m.refresh_rate)
+                        .collect();
+                }
+                rates.sort_unstable_by(|a, b| b.cmp(a));
+                rates.dedup();
+                if rr > 0 && !rates.contains(&rr) {
+                    rates.insert(0, rr);
+                }
+                let mut chosen_rr = rr;
+                ComboBox::new(("refresh", event_key), "refresh")
+                    .selected_text(format!("{rr} Hz"))
+                    .show_ui(ui, |ui| {
+                        for r in rates {
+                            ui.selectable_value(&mut chosen_rr, r, format!("{r} Hz"));
+                        }
+                    });
+                if chosen_rr != rr {
+                    set_u32(action, "RefreshRate", chosen_rr);
+                    *dirty = true;
+                }
+            } else if ui
+                .add(egui::DragValue::new(&mut rr).suffix(" Hz").range(0..=1000))
+                .changed()
+            {
+                set_u32(action, "RefreshRate", rr);
+                *dirty = true;
+            }
+        });
+        let mut change_cd = action
+            .get("ChangeColorDepth")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ui.checkbox(&mut change_cd, "Color depth").changed() {
+            set_bool(action, "ChangeColorDepth", change_cd);
+            *dirty = true;
+        }
+        let mut cd = get_u32(action, "ColorDepth");
+        ui.add_enabled_ui(change_cd, |ui| {
+            if has_modes {
+                let mut depths: Vec<u32> = modes
+                    .iter()
+                    .filter(|m| m.bits_per_pel > 0)
+                    .map(|m| m.bits_per_pel)
+                    .collect();
+                depths.sort_unstable_by(|a, b| b.cmp(a));
+                depths.dedup();
+                if cd > 0 && !depths.contains(&cd) {
+                    depths.insert(0, cd);
+                }
+                let mut chosen_cd = cd;
+                ComboBox::new(("color_depth", event_key), "color depth")
+                    .selected_text(format!("{cd} bpp"))
+                    .show_ui(ui, |ui| {
+                        for d in depths {
+                            ui.selectable_value(&mut chosen_cd, d, format!("{d} bpp"));
+                        }
+                    });
+                if chosen_cd != cd {
+                    set_u32(action, "ColorDepth", chosen_cd);
+                    *dirty = true;
+                }
+            } else if ui
+                .add(egui::DragValue::new(&mut cd).range(0..=256))
+                .changed()
+            {
+                set_u32(action, "ColorDepth", cd);
+                *dirty = true;
+            }
+        });
+        ui.label(
+            RichText::new("(color depth: NVIDIA only)")
+                .color(GREY)
+                .small(),
+        );
+    });
+    false
+}
+
+/// Single AudioDeviceAction editor for one event. Returns true if removed.
+fn audio_editor(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Value>,
+    playback: &[(String, String, String)],
+    record: &[(String, String, String)],
+    dirty: &mut bool,
+) -> bool {
+    let idx = actions
+        .iter()
+        .position(|a| short_type(a) == "AudioDeviceAction");
+    let Some(idx) = idx else {
+        if ui.button("Add audio device action").clicked() {
+            actions.push(json!({
+                "$type": "AutoActions.Profiles.Actions.AudioDeviceAction, AutoActions",
+                "PlaybackDeviceID": playback.first().map(|(g, _, _)| g.clone()).unwrap_or_default(),
+                "ChangePlaybackDevice": true,
+                "RecordDeviceID": record.first().map(|(g, _, _)| g.clone()).unwrap_or_default(),
+                "ChangeRecordDevice": false
+            }));
+            *dirty = true;
+        }
+        return false;
+    };
+    let action = &mut actions[idx];
+    let mut removed = false;
+    ui.horizontal(|ui| {
+        let mut change_pb = action
+            .get("ChangePlaybackDevice")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ui.checkbox(&mut change_pb, "Playback").changed() {
+            set_bool(action, "ChangePlaybackDevice", change_pb);
+            *dirty = true;
+        }
+        let cur = get_str(action, "PlaybackDeviceID").to_string();
+        let mut chosen = cur.clone();
+        let selected = playback
+            .iter()
+            .find(|(g, _, _)| *g == cur)
+            .map(|(_, name, _)| {
+                if name.is_empty() {
+                    cur.clone()
+                } else {
+                    name.clone()
+                }
+            })
+            .unwrap_or_else(|| {
+                if cur.is_empty() {
+                    "— none —".into()
+                } else {
+                    cur.clone()
+                }
+            });
+        ComboBox::new(("audio_pb", idx), "playback device")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (g, name, _) in playback {
+                    ui.selectable_value(
+                        &mut chosen,
+                        g.clone(),
+                        if name.is_empty() {
+                            g.clone()
+                        } else {
+                            name.clone()
+                        },
+                    );
+                }
+            });
+        if chosen != cur {
+            set_str(action, "PlaybackDeviceID", &chosen);
+            *dirty = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        let mut change_rec = action
+            .get("ChangeRecordDevice")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ui.checkbox(&mut change_rec, "Record").changed() {
+            set_bool(action, "ChangeRecordDevice", change_rec);
+            *dirty = true;
+        }
+        let cur = get_str(action, "RecordDeviceID").to_string();
+        let mut chosen = cur.clone();
+        let selected = record
+            .iter()
+            .find(|(g, _, _)| *g == cur)
+            .map(|(_, name, _)| {
+                if name.is_empty() {
+                    cur.clone()
+                } else {
+                    name.clone()
+                }
+            })
+            .unwrap_or_else(|| {
+                if cur.is_empty() {
+                    "— none —".into()
+                } else {
+                    cur.clone()
+                }
+            });
+        ComboBox::new(("audio_rec", idx), "record device")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (g, name, _) in record {
+                    ui.selectable_value(
+                        &mut chosen,
+                        g.clone(),
+                        if name.is_empty() {
+                            g.clone()
+                        } else {
+                            name.clone()
+                        },
+                    );
+                }
+            });
+        if chosen != cur {
+            set_str(action, "RecordDeviceID", &chosen);
+            *dirty = true;
+        }
+        if ui
+            .button(RichText::new("×").color(RED))
+            .on_hover_text("Remove audio action")
+            .clicked()
+        {
+            *dirty = true;
+            removed = true;
+        }
+    });
+    if removed {
+        actions.remove(idx);
+        return true;
+    }
+    false
+}
+
+/// RunProgram / CloseProgram / Reference editors for one event.
+/// Returns the index to remove, if any.
+fn other_actions_editor(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Value>,
+    event_key: &str,
+    profiles: &[(String, String)],
+    dirty: &mut bool,
+) -> Option<usize> {
+    let mut remove: Option<usize> = None;
+    for (idx, action) in actions.iter_mut().enumerate() {
+        let kind = short_type(action);
+        match kind.as_str() {
+            "RunProgramAction" => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Run program").color(PURPLE));
+                    let mut fp = get_str(action, "FilePath").to_string();
+                    if TextEdit::singleline(&mut fp)
+                        .hint_text("C:\\path\\app.exe")
+                        .desired_width(240.0)
+                        .ui(ui)
+                        .changed()
+                    {
+                        set_str(action, "FilePath", &fp);
+                        *dirty = true;
+                    }
+                    let mut args = get_str(action, "Arguments").to_string();
+                    if TextEdit::singleline(&mut args)
+                        .hint_text("arguments")
+                        .desired_width(140.0)
+                        .ui(ui)
+                        .changed()
+                    {
+                        set_str(action, "Arguments", &args);
+                        *dirty = true;
+                    }
+                    let mut wait = action
+                        .get("WaitForEnd")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if ui.checkbox(&mut wait, "Wait").changed() {
+                        set_bool(action, "WaitForEnd", wait);
+                        *dirty = true;
+                    }
+                    if ui.button(RichText::new("×").color(RED)).clicked() {
+                        remove = Some(idx);
+                    }
+                });
+            }
+            "CloseProgramAction" => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Close program").color(PURPLE));
+                    let mut name = get_str(action, "ProcessName").to_string();
+                    if TextEdit::singleline(&mut name)
+                        .hint_text("process name")
+                        .desired_width(140.0)
+                        .ui(ui)
+                        .changed()
+                    {
+                        set_str(action, "ProcessName", &name);
+                        *dirty = true;
+                    }
+                    let mut force = action
+                        .get("Force")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if ui.checkbox(&mut force, "Force").changed() {
+                        set_bool(action, "Force", force);
+                        *dirty = true;
+                    }
+                    if ui.button(RichText::new("×").color(RED)).clicked() {
+                        remove = Some(idx);
+                    }
+                });
+            }
+            "ReferenceProfileAction" => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Reference profile").color(PURPLE));
+                    let cur = get_str(action, "ReferenceGuid").to_string();
+                    let mut chosen = cur.clone();
+                    let selected = profiles
+                        .iter()
+                        .find(|(g, _)| *g == cur)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| "— none —".into());
+                    ComboBox::new(("reference", event_key, idx), "reference")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (g, n) in profiles {
+                                ui.selectable_value(&mut chosen, g.clone(), n);
+                            }
+                        });
+                    if chosen != cur {
+                        set_str(action, "ReferenceGuid", &chosen);
+                        *dirty = true;
+                    }
+                    if ui.button(RichText::new("×").color(RED)).clicked() {
+                        remove = Some(idx);
+                    }
+                });
+            }
+            _ => {
+                ui.label(format!("{kind} (unknown action — preserved)"));
+            }
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui.button("+ Run program").clicked() {
+            actions.push(json!({
+                "$type": "AutoActions.Profiles.Actions.RunProgramAction, AutoActions",
+                "FilePath": "",
+                "Arguments": "",
+                "WaitForEnd": false
+            }));
+            *dirty = true;
+        }
+        if ui.button("+ Close program").clicked() {
+            actions.push(json!({
+                "$type": "AutoActions.Profiles.Actions.CloseProgramAction, AutoActions",
+                "ProcessName": "",
+                "Force": false
+            }));
+            *dirty = true;
+        }
+        if ui.button("+ Reference profile").clicked() {
+            actions.push(json!({
+                "$type": "AutoActions.Profiles.Actions.ReferenceProfileAction, AutoActions",
+                "ReferenceGuid": profiles.first().map(|(g, _)| g.clone()).unwrap_or_default()
+            }));
+            *dirty = true;
+        }
+    });
+    remove
 }
 
 impl App {
@@ -189,6 +727,9 @@ impl App {
             last_running_refresh: f64::NEG_INFINITY,
             displays: Vec::new(),
             refresh_displays: true,
+            audio_playback: Vec::new(),
+            audio_record: Vec::new(),
+            audio_loaded: false,
         };
         app.refresh_running();
         app.refresh_displays();
@@ -262,6 +803,69 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Add dropped `.exe` files as app assignments; name defaults to the
+    /// file stem, duplicates by path are skipped.
+    fn add_dropped_files(&mut self, files: &[PathBuf]) {
+        let mut added = 0usize;
+        for path in files {
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                continue;
+            }
+            let Some(name) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            let exists = self
+                .root
+                .get("ApplicationProfileAssignments")
+                .and_then(Value::as_array)
+                .is_some_and(|apps| {
+                    apps.iter().any(|a| {
+                        a.get("Application")
+                            .and_then(|x| x.get("ApplicationFilePath"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&path_str))
+                    })
+                });
+            if exists {
+                continue;
+            }
+            let guid = self
+                .profiles()
+                .first()
+                .map(|(g, _)| g.clone())
+                .unwrap_or_default();
+            arr(&mut self.root, "ApplicationProfileAssignments").push(json!({
+                "$type": "AutoActions.ApplicationProfileAssignment, AutoActions",
+                "Application": {
+                    "$type": "AutoActions.ApplicationItem, AutoActions",
+                    "DisplayName": name,
+                    "ApplicationName": name,
+                    "IsUWP": false,
+                    "ApplicationFilePath": path_str,
+                    "UWPIdentity": "",
+                    "UWPFullPackageName": "",
+                    "UWPApplicationID": ""
+                },
+                "ProfileGUID": guid,
+            }));
+            added += 1;
+        }
+        if added > 0 {
+            self.dirty = true;
+            self.tab = Tab::Apps;
+            self.status = format!("Added {added} app(s) — Save to apply.");
+        }
+    }
+
     fn ui_apps(&mut self, ui: &mut egui::Ui) {
         if ui.button(RichText::new("+ Add app").color(GREEN)).clicked() {
             let guid = self
@@ -285,6 +889,7 @@ impl App {
             }));
             self.dirty = true;
         }
+        ui.label(RichText::new("Tip: drag .exe files into this window to add them.").color(GREY));
         ui.separator();
         let profiles = self.profiles();
         let mut remove: Option<usize> = None;
@@ -297,6 +902,7 @@ impl App {
         for i in 0..len {
             let a = &mut arr(&mut self.root, "ApplicationProfileAssignments")[i];
             let mut changed = false;
+            let mut is_uwp = false;
             ui.horizontal(|ui| {
                 let name = a
                     .get("Application")
@@ -313,7 +919,18 @@ impl App {
                         GREY
                     }),
                 );
+                is_uwp = a
+                    .get("Application")
+                    .and_then(|x| x.get("IsUWP"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if let Some(o) = a.get_mut("Application").and_then(Value::as_object_mut) {
+                    let mut uwp = o.get("IsUWP").and_then(Value::as_bool).unwrap_or(false);
+                    if ui.checkbox(&mut uwp, "UWP").changed() {
+                        o.insert("IsUWP".into(), Value::Bool(uwp));
+                        is_uwp = uwp;
+                        changed = true;
+                    }
                     let mut s = o
                         .get("ApplicationName")
                         .and_then(Value::as_str)
@@ -328,19 +945,21 @@ impl App {
                         o.insert("ApplicationName".into(), Value::String(s));
                         changed = true;
                     }
-                    let mut p = o
-                        .get("ApplicationFilePath")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let p_changed = TextEdit::singleline(&mut p)
-                        .hint_text("F:\\path\\app.exe")
-                        .desired_width(260.0)
-                        .ui(ui)
-                        .changed();
-                    if p_changed {
-                        o.insert("ApplicationFilePath".into(), Value::String(p));
-                        changed = true;
+                    if !uwp {
+                        let mut p = o
+                            .get("ApplicationFilePath")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let p_changed = TextEdit::singleline(&mut p)
+                            .hint_text("F:\\path\\app.exe")
+                            .desired_width(260.0)
+                            .ui(ui)
+                            .changed();
+                        if p_changed {
+                            o.insert("ApplicationFilePath".into(), Value::String(p));
+                            changed = true;
+                        }
                     }
                 }
                 let cur_guid = get_str(a, "ProfileGUID").to_string();
@@ -373,6 +992,30 @@ impl App {
                     remove = Some(i);
                 }
             });
+            if is_uwp {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    if let Some(o) = a.get_mut("Application").and_then(Value::as_object_mut) {
+                        for (key, hint, w) in [
+                            ("UWPIdentity", "UWPIdentity", 200.0),
+                            ("UWPFamilyPackageName", "UWPFamilyPackageName", 280.0),
+                            ("UWPApplicationID", "UWPApplicationID", 140.0),
+                        ] {
+                            let mut s =
+                                o.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+                            if TextEdit::singleline(&mut s)
+                                .hint_text(hint)
+                                .desired_width(w)
+                                .ui(ui)
+                                .changed()
+                            {
+                                o.insert(key.into(), Value::String(s));
+                                changed = true;
+                            }
+                        }
+                    }
+                });
+            }
             if changed {
                 self.dirty = true;
             }
@@ -383,8 +1026,16 @@ impl App {
         }
     }
 
-    fn hdr_action_editor(&mut self, ui: &mut egui::Ui, event_key: &str, label: &str) {
-        ui.label(RichText::new(label).color(PURPLE).strong());
+    fn event_editor(&mut self, ui: &mut egui::Ui, event_key: &str, label: &str) {
+        if !self.audio_loaded {
+            self.audio_loaded = true;
+            self.audio_playback = audio::list_guids(audio::E_RENDER).unwrap_or_default();
+            self.audio_record = audio::list_guids(audio::E_CAPTURE).unwrap_or_default();
+        }
+        let displays = self.displays.clone();
+        let audio_pb = self.audio_playback.clone();
+        let audio_rec = self.audio_record.clone();
+        let profiles = self.profiles();
         let actions = arr(&mut self.root, "ApplicationProfiles")
             .get_mut(self.selected_profile)
             .and_then(|p| p.get_mut(event_key))
@@ -392,74 +1043,18 @@ impl App {
         let Some(actions) = actions else {
             return;
         };
-        let idx = actions
-            .iter()
-            .position(|a| short_type(a) == "DisplayAction");
-        let Some(idx) = idx else {
-            if ui.button(format!("Add HDR action ({label})")).clicked() {
-                actions.push(json!({
-                    "$type": "AutoActions.Profiles.Actions.DisplayAction, AutoActions",
-                    "DisplayUID": self.displays.first().map(|d| d.uid).unwrap_or(0),
-                    "ChangeHDR": true,
-                    "EnableHDR": event_key == "ApplicationStarted",
-                    "ChangeResolution": false,
-                    "Resolution": "0, 0",
-                    "ChangeRefreshRate": false,
-                    "RefreshRate": 0,
-                    "ChangeColorDepth": false,
-                    "ColorDepth": 0
-                }));
-                self.dirty = true;
-            }
-            return;
-        };
-        let action = &mut actions[idx];
-        ui.horizontal(|ui| {
-            let mut change_hdr = action
-                .get("ChangeHDR")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if ui.checkbox(&mut change_hdr, "Change HDR").changed() {
-                set_bool(action, "ChangeHDR", change_hdr);
-                self.dirty = true;
-            }
-            let mut enable = action
-                .get("EnableHDR")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let enable_label = if enable { "HDR on" } else { "HDR off" };
-            if ui.checkbox(&mut enable, enable_label).changed() {
-                set_bool(action, "EnableHDR", enable);
-                self.dirty = true;
-            }
-            let uid = action
-                .get("DisplayUID")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            let mut chosen = uid;
-            let selected = self
-                .displays
-                .iter()
-                .find(|d| d.uid == uid)
-                .map(|d| d.label())
-                .unwrap_or_else(|| format!("UID {uid}"));
-            ComboBox::new(("display", event_key), "display")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    for d in &self.displays {
-                        ui.selectable_value(
-                            &mut chosen,
-                            d.uid,
-                            format!("{} — {}", d.label(), d.detail()),
-                        );
-                    }
-                    ui.selectable_value(&mut chosen, hdr::ALL_DISPLAYS_UID, "All displays");
-                });
-            if chosen != uid {
-                set_u32(action, "DisplayUID", chosen);
-                self.dirty = true;
-            }
-        });
+        egui::CollapsingHeader::new(RichText::new(label).color(PURPLE).strong())
+            .default_open(event_key == "ApplicationStarted")
+            .show(ui, |ui| {
+                display_editor(ui, actions, event_key, &displays, &mut self.dirty);
+                audio_editor(ui, actions, &audio_pb, &audio_rec, &mut self.dirty);
+                if let Some(remove) =
+                    other_actions_editor(ui, actions, event_key, &profiles, &mut self.dirty)
+                {
+                    actions.remove(remove);
+                    self.dirty = true;
+                }
+            });
     }
 
     fn ui_profiles(&mut self, ui: &mut egui::Ui) {
@@ -530,30 +1125,10 @@ impl App {
             }
         }
         ui.separator();
-        self.hdr_action_editor(ui, "ApplicationStarted", "On start");
-        self.hdr_action_editor(ui, "ApplicationClosed", "On close");
-        // Other action types, read-only.
-        if let Some(p) = self
-            .root
-            .get("ApplicationProfiles")
-            .and_then(Value::as_array)
-            .and_then(|a| a.get(self.selected_profile))
-        {
-            for key in [
-                "ApplicationStarted",
-                "ApplicationClosed",
-                "ApplicationGotFocus",
-                "ApplicationLostFocus",
-            ] {
-                if let Some(actions) = p.get(key).and_then(Value::as_array) {
-                    for a in actions {
-                        if short_type(a) != "DisplayAction" {
-                            ui.label(format!("  {key}: {}", short_type(a)));
-                        }
-                    }
-                }
-            }
-        }
+        self.event_editor(ui, "ApplicationStarted", "On start");
+        self.event_editor(ui, "ApplicationClosed", "On close");
+        self.event_editor(ui, "ApplicationGotFocus", "On focus");
+        self.event_editor(ui, "ApplicationLostFocus", "On focus lost");
     }
 
     fn ui_displays(&mut self, ui: &mut egui::Ui) {
@@ -628,6 +1203,16 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_dropped_files(&dropped);
+        }
         let now = ctx.input(|i| i.time);
         if now > 0.0 {
             // Repaint ~2 Hz for live running indicators. The process snapshot
@@ -672,11 +1257,15 @@ impl eframe::App for App {
             });
             ui.add_space(2.0);
         });
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Apps => self.ui_apps(ui),
-            Tab::Profiles => self.ui_profiles(ui),
-            Tab::Displays => self.ui_displays(ui),
-            Tab::Settings => self.ui_settings(ui),
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.tab {
+                    Tab::Apps => self.ui_apps(ui),
+                    Tab::Profiles => self.ui_profiles(ui),
+                    Tab::Displays => self.ui_displays(ui),
+                    Tab::Settings => self.ui_settings(ui),
+                });
         });
         if !self.status.is_empty() {
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {

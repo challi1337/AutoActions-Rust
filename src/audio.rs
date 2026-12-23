@@ -58,6 +58,26 @@ fn policy_config_clsid() -> windows_sys::core::GUID {
     ])
 }
 
+/// PKEY_DeviceInterface_FriendlyName: fmtid {A45C254E-DF1C-4EFD-5020-67D146A850E0},
+/// pid 14. This is the key the endpoint property store actually carries
+/// (verified live: "Chat (Audio Interface)"); PKEY_Device_FriendlyName
+/// is absent from the store.
+#[repr(C)]
+struct PropertyKey {
+    fmtid: windows_sys::core::GUID,
+    pid: u32,
+}
+
+fn pkey_device_interface_friendly_name() -> PropertyKey {
+    PropertyKey {
+        fmtid: guid_from_bytes([
+            0x4E, 0x25, 0x5C, 0xA4, 0x1C, 0xDF, 0xFD, 0x4E, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8,
+            0x50, 0xE0,
+        ]),
+        pid: 14,
+    }
+}
+
 fn ipolicy_config_iid() -> windows_sys::core::GUID {
     // {F8679F50-850A-41CF-9C72-430F290290C8}
     guid_from_bytes([
@@ -270,30 +290,93 @@ fn normalize_guid(g: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Friendly name (e.g. "Chat (Audio Interface)") via
+/// IMMDevice::OpenPropertyStore (slot 4) + IPropertyStore::GetValue
+/// (slot 5), both verified live. None when unavailable.
+fn device_friendly_name(device: *mut std::ffi::c_void) -> Option<String> {
+    // SAFETY: slot 4, signature (this, DWORD stgmAccess, **IPropertyStore);
+    // STGM_READ = 0. GetValue slot 5, signature (this, *const PROPERTYKEY,
+    // *mut PROPVARIANT). PROPVARIANT is 32 bytes; VT_LPWSTR pointer sits at
+    // offset 8 and is CoTaskMem-allocated.
+    unsafe {
+        let vtbl = *(device as *const VTable);
+        let open: extern "system" fn(
+            *mut std::ffi::c_void,
+            u32,
+            *mut *mut std::ffi::c_void,
+        ) -> HResult = std::mem::transmute(*vtbl.add(4));
+        let mut store: *mut std::ffi::c_void = std::ptr::null_mut();
+        if open(device, 0, &mut store) < 0 || store.is_null() {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let vtbl = *(store as *const VTable);
+            let get: extern "system" fn(
+                *mut std::ffi::c_void,
+                *const PropertyKey,
+                *mut u8,
+            ) -> HResult = std::mem::transmute(*vtbl.add(5));
+            let mut pv = [0u8; 32];
+            let key = pkey_device_interface_friendly_name();
+            if get(store, &key, pv.as_mut_ptr()) < 0 {
+                return None;
+            }
+            if u16::from_le_bytes([pv[0], pv[1]]) != 31 {
+                // Not VT_LPWSTR.
+                return None;
+            }
+            let pwstr = std::ptr::read_unaligned(pv.as_ptr().add(8) as *const *mut u16);
+            if pwstr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *pwstr.add(len) != 0 {
+                len += 1;
+            }
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr, len));
+            windows_sys::Win32::System::Com::CoTaskMemFree(pwstr as *mut std::ffi::c_void);
+            Some(name)
+        })();
+        release(store);
+        result
+    }
+}
+
 struct DeviceIds(Vec<String>);
 
-fn enumerate_ids(flow: u32) -> Result<DeviceIds, String> {
+/// (id, friendly name) for every active endpoint of `flow`.
+fn enumerate_devices(flow: u32) -> Result<Vec<(String, Option<String>)>, String> {
     let _com = ComGuard::init()?;
     let enumerator = co_create(mmdevice_enumerator_clsid(), immdevice_enumerator_iid())?;
-    let result = (|| -> Result<Vec<String>, String> {
+    let result = (|| -> Result<Vec<(String, Option<String>)>, String> {
         let collection = enum_endpoints(enumerator, flow)?;
-        let mut ids = Vec::new();
+        let mut devices = Vec::new();
         let r = (|| -> Result<(), String> {
             let count = collection_count(collection)?;
             for i in 0..count {
                 let device = collection_item(collection, i)?;
                 let id_result = device_get_id(device);
+                let name = device_friendly_name(device);
                 release(device);
-                ids.push(id_result?);
+                devices.push((id_result?, name));
             }
             Ok(())
         })();
         release(collection);
         r?;
-        Ok(ids)
+        Ok(devices)
     })();
     release(enumerator);
-    result.map(DeviceIds)
+    result
+}
+
+fn enumerate_ids(flow: u32) -> Result<DeviceIds, String> {
+    Ok(DeviceIds(
+        enumerate_devices(flow)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+    ))
 }
 
 /// Set `device_id` as default for Console + Multimedia (original
@@ -379,13 +462,34 @@ fn default_endpoint_id(flow: u32, role: i32) -> Result<String, String> {
     result
 }
 
+/// (GUID, friendly name, full device id) triples for `flow`, GUIDs
+/// normalized like `set_default_by_guid` expects. Name is empty when the
+/// property store has no friendly name. Devices without an embedded GUID
+/// are skipped (they cannot be addressed by a stored GUID).
+pub fn list_guids(flow: u32) -> Result<Vec<(String, String, String)>, String> {
+    Ok(enumerate_devices(flow)?
+        .into_iter()
+        .filter_map(|(id, name)| {
+            first_guid_normalized(&id).map(|g| (g, name.unwrap_or_default(), id))
+        })
+        .collect())
+}
+
 /// List active endpoints for `audio list` verification.
 pub fn list_devices() -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for (label, flow) in [("playback", E_RENDER), ("record", E_CAPTURE)] {
-        for id in enumerate_ids(flow)?.0 {
+        for (id, name) in enumerate_devices(flow)? {
             let guid = first_guid_normalized(&id).unwrap_or_else(|| "(no guid)".into());
-            out.push((label.to_string(), format!("{guid}  {id}")));
+            let shown = name.unwrap_or_default();
+            out.push((
+                label.to_string(),
+                if shown.is_empty() {
+                    format!("{guid}  {id}")
+                } else {
+                    format!("{shown}  ({guid})")
+                },
+            ));
         }
     }
     Ok(out)
