@@ -129,6 +129,9 @@ pub fn list_displays() -> Vec<DisplayInfo> {
 pub fn device_name_for_uid(uid: u32) -> Option<String> {
     let paths = crate::hdr::enumerate_paths().ok()?;
     let path = paths.iter().find(|p| p.target_id == uid)?;
+    if !path.active {
+        return None; // idle target has no GDI device name / current mode
+    }
     crate::hdr::source_device_name(&path.adapter_id, path.source_id)
 }
 /// Returns DISP_CHANGE_* code (0 = DISP_CHANGE_SUCCESSFUL).

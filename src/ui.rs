@@ -41,6 +41,7 @@ struct DisplayRow {
     refresh_rate: f64,
     hdr: Option<bool>,
     hdr_supported: Option<bool>,
+    active: bool,
 }
 
 impl DisplayRow {
@@ -74,6 +75,9 @@ impl DisplayRow {
         if !self.edid.is_empty() {
             parts.push(format!("EDID {}", self.edid));
         }
+        if !self.active {
+            parts.push("not connected".into());
+        }
         match self.hdr_supported {
             Some(true) => parts.push("HDR supported".into()),
             Some(false) => parts.push("no HDR".into()),
@@ -92,6 +96,7 @@ struct App {
     selected_profile: usize,
     running: Vec<String>,      // lowercased process stems, refreshed live
     last_running_refresh: f64, // ctx input time of the last process snapshot
+    last_display_refresh: f64, // ctx input time of the last display enumeration
     displays: Vec<DisplayRow>,
     refresh_displays: bool,
     audio_playback: Vec<(String, String, String)>, // (guid, friendly name, device id)
@@ -725,6 +730,7 @@ impl App {
             selected_profile: 0,
             running: Vec::new(),
             last_running_refresh: f64::NEG_INFINITY,
+            last_display_refresh: f64::NEG_INFINITY,
             displays: Vec::new(),
             refresh_displays: true,
             audio_playback: Vec::new(),
@@ -767,6 +773,7 @@ impl App {
                             refresh_rate: p.refresh_rate,
                             hdr,
                             hdr_supported,
+                            active: p.active,
                         }
                     })
                     .collect()
@@ -1138,13 +1145,16 @@ impl App {
         ui.separator();
         for d in &mut self.displays {
             ui.horizontal(|ui| {
+                let (_, rect) = ui.allocate_space(egui::vec2(10.0, 10.0));
+                ui.painter()
+                    .circle_filled(rect.center(), 4.0, if d.active { GREEN } else { RED });
                 ui.vertical(|ui| {
                     ui.label(RichText::new(d.label()).strong());
                     ui.label(RichText::new(d.detail()).color(GREY).small());
                 });
-                if d.hdr_supported == Some(false) {
+                if d.active && d.hdr_supported == Some(false) {
                     ui.label(RichText::new("HDR not available").color(GREY));
-                } else {
+                } else if d.active {
                     match d.hdr {
                         Some(true) => {
                             ui.label(RichText::new("HDR on").color(PURPLE));
@@ -1159,7 +1169,8 @@ impl App {
                 }
                 let target = d.hdr != Some(true);
                 // No toggle for monitors that cannot do HDR at all.
-                if d.hdr_supported != Some(false)
+                if d.active
+                    && d.hdr_supported != Some(false)
                     && ui
                         .button(if target { "Turn on" } else { "Turn off" })
                         .clicked()
@@ -1223,6 +1234,10 @@ impl eframe::App for App {
                 self.last_running_refresh = now;
                 self.refresh_running();
             }
+            if now - self.last_display_refresh >= 10.0 {
+                self.last_display_refresh = now;
+                self.refresh_displays();
+            }
         }
         if self.refresh_displays {
             self.refresh_displays();
@@ -1231,17 +1246,6 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("AutoActions").color(PURPLE).strong());
                 ui.label("Rust port");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.dirty {
-                        ui.label(RichText::new("● unsaved").color(PURPLE));
-                    }
-                    let save_btn = ui.button(if self.dirty { "Save (Ctrl+S)" } else { "Save" });
-                    if save_btn.clicked()
-                        || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
-                    {
-                        self.save();
-                    }
-                });
             });
             ui.horizontal(|ui| {
                 for (tab, label) in [
@@ -1254,6 +1258,25 @@ impl eframe::App for App {
                         self.tab = tab;
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.dirty {
+                        ui.label(RichText::new("Unsaved changes").color(PURPLE));
+                    }
+                    let save_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(if self.dirty { "Save (Ctrl+S)" } else { "Save" })
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(if self.dirty { PURPLE } else { PURPLE_DARK })
+                        .min_size(egui::vec2(110.0, 30.0)),
+                    );
+                    if save_btn.clicked()
+                        || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+                    {
+                        self.save();
+                    }
+                });
             });
             ui.add_space(2.0);
         });

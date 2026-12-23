@@ -2,7 +2,7 @@
 //!
 //! Reverse-engineered from the shipped `HDRController.dll` (Ghidra): all four
 //! exports reduce to `GetDisplayConfigBufferSizes` + `QueryDisplayConfig`
-//! (flags=2, QDC_ALL_PATHS) and `DisplayConfig{Get,Set}DeviceInfo` with
+//! (flags=2, QDC_ONLY_ACTIVE_PATHS) and `DisplayConfig{Get,Set}DeviceInfo` with
 //! `DISPLAYCONFIG_DEVICE_INFO_HDR` (type 0x10, size 0x18).
 //! A display's UID is the `id` of its target `DISPLAYCONFIG_MODE_INFO`.
 //!
@@ -16,7 +16,7 @@ use std::mem::size_of;
 use windows_sys::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, QUERY_DISPLAY_CONFIG_FLAGS,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows_sys::Win32::Foundation::{BOOL, LUID};
 
@@ -31,7 +31,6 @@ extern "system" {
     fn DisplayConfigSetDeviceInfo(set: *const DISPLAYCONFIG_DEVICE_INFO_HEADER) -> u32;
 }
 
-pub const QDC_ALL_PATHS: QUERY_DISPLAY_CONFIG_FLAGS = 2;
 pub const ALL_DISPLAYS_UID: u32 = u32::MAX;
 const DEVICE_INFO_HDR_TYPE: i32 = 16; // DISPLAYCONFIG_DEVICE_INFO_HDR (SET_HDR_STATE)
 const DEVICE_INFO_SOURCE_NAME_TYPE: i32 = 1; // DISPLAYCONFIG_DEVICE_INFO_SOURCE_NAME
@@ -92,6 +91,7 @@ pub struct PathInfo {
     pub width: u32, // current mode, 0 if unavailable
     pub height: u32,
     pub refresh_rate: f64, // Hz, 0.0 if unavailable
+    pub active: bool,      // has a live path (QDC_ONLY_ACTIVE_PATHS); false = known but idle
 }
 
 pub type Luid = (i32, u32);
@@ -105,23 +105,23 @@ fn wide_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Enumerate all display paths. Mirrors DLL `FUN_180001000` (max 8 paths there;
-/// here unbounded, sized from `GetDisplayConfigBufferSizes`).
-pub fn enumerate_paths() -> Result<Vec<PathInfo>, String> {
+fn query_display_config(
+    flags: u32,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), String> {
     unsafe {
         let mut num_paths = 0u32;
         let mut num_mode_infos = 0u32;
-        let rc = GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut num_paths, &mut num_mode_infos);
+        let rc = GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_mode_infos);
         if rc != 0 {
             return Err(format!(
-                "GetDisplayConfigBufferSizes failed: WIN32_ERROR {rc}"
+                "GetDisplayConfigBufferSizes({flags}) failed: WIN32_ERROR {rc}"
             ));
         }
         let mut paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); num_paths as usize];
         let mut modes =
             vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); num_mode_infos as usize];
         let rc = QueryDisplayConfig(
-            QDC_ALL_PATHS,
+            flags,
             &mut num_paths,
             paths.as_mut_ptr(),
             &mut num_mode_infos,
@@ -129,54 +129,101 @@ pub fn enumerate_paths() -> Result<Vec<PathInfo>, String> {
             std::ptr::null_mut(),
         );
         if rc != 0 {
-            return Err(format!("QueryDisplayConfig failed: WIN32_ERROR {rc}"));
+            return Err(format!(
+                "QueryDisplayConfig({flags}) failed: WIN32_ERROR {rc}"
+            ));
         }
         paths.truncate(num_paths as usize);
         modes.truncate(num_mode_infos as usize);
+        Ok((paths, modes))
+    }
+}
 
-        let mut out = Vec::with_capacity(paths.len());
-        for p in &paths {
-            // The target mode entry for this path is at targetInfo.modeInfoIdx.
-            let idx = p.targetInfo.Anonymous.modeInfoIdx as usize;
-            let mode = modes
-                .get(idx)
-                .filter(|m| {
+/// Active paths first (full mode info), then known-but-idle targets from
+/// QDC_ALL_PATHS (name only, mode 0). Idle targets with no friendly name or
+/// device path (unplugged virtual connectors) are dropped. Mirrors DLL
+/// `FUN_180001000` for the active set (max 8 paths there; here unbounded).
+pub fn enumerate_paths() -> Result<Vec<PathInfo>, String> {
+    let (paths, modes) = query_display_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let mut out: Vec<PathInfo> = Vec::new();
+    for p in &paths {
+        // The target mode entry for this path is at targetInfo.modeInfoIdx.
+        let idx = unsafe { p.targetInfo.Anonymous.modeInfoIdx } as usize;
+        let mode = modes
+            .get(idx)
+            .filter(|m| {
+                m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                    && luid_from(&m.adapterId) == luid_from(&p.targetInfo.adapterId)
+            })
+            .or_else(|| {
+                modes.iter().find(|m| {
                     m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                        && m.id == p.targetInfo.id
                         && luid_from(&m.adapterId) == luid_from(&p.targetInfo.adapterId)
                 })
-                .or_else(|| {
-                    modes.iter().find(|m| {
-                        m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
-                            && m.id == p.targetInfo.id
-                            && luid_from(&m.adapterId) == luid_from(&p.targetInfo.adapterId)
-                    })
-                });
-            let Some(m) = mode else { continue };
-            let sig = m.Anonymous.targetMode.targetVideoSignalInfo;
-            let refresh = if sig.vSyncFreq.Denominator != 0 {
-                sig.vSyncFreq.Numerator as f64 / sig.vSyncFreq.Denominator as f64
-            } else if p.targetInfo.refreshRate.Denominator != 0 {
-                p.targetInfo.refreshRate.Numerator as f64
-                    / p.targetInfo.refreshRate.Denominator as f64
-            } else {
-                0.0
-            };
-            let info = target_device_info(&p.targetInfo.adapterId, p.targetInfo.id);
+            });
+        let Some(m) = mode else { continue };
+        let sig = unsafe { m.Anonymous.targetMode.targetVideoSignalInfo };
+        let refresh = if sig.vSyncFreq.Denominator != 0 {
+            sig.vSyncFreq.Numerator as f64 / sig.vSyncFreq.Denominator as f64
+        } else if p.targetInfo.refreshRate.Denominator != 0 {
+            p.targetInfo.refreshRate.Numerator as f64 / p.targetInfo.refreshRate.Denominator as f64
+        } else {
+            0.0
+        };
+        let info = target_device_info(&p.targetInfo.adapterId, p.targetInfo.id);
+        let entry = PathInfo {
+            adapter_id: luid_from(&p.targetInfo.adapterId),
+            source_id: p.sourceInfo.id,
+            target_id: m.id,
+            monitor_device_path: info.monitor_device_path,
+            friendly_name: info.friendly_name,
+            output_technology: info.output_technology,
+            connector_instance: info.connector_instance,
+            width: sig.activeSize.cx,
+            height: sig.activeSize.cy,
+            refresh_rate: refresh,
+            active: true,
+        };
+        if !out
+            .iter()
+            .any(|e| e.target_id == entry.target_id && e.adapter_id == entry.adapter_id)
+        {
+            out.push(entry);
+        }
+    }
+    // Idle targets: QDC_ALL_PATHS lists every possible source/target combo
+    // (modeInfoIdx = -1); only the distinct targets carry name info.
+    if let Ok((all_paths, _)) = query_display_config(QDC_ALL_PATHS) {
+        for p in &all_paths {
+            let adapter_id = luid_from(&p.targetInfo.adapterId);
+            let target_id = p.targetInfo.id;
+            if out
+                .iter()
+                .any(|e| e.target_id == target_id && e.adapter_id == adapter_id)
+            {
+                continue;
+            }
+            let info = target_device_info(&p.targetInfo.adapterId, target_id);
+            if info.friendly_name.is_empty() && info.monitor_device_path.is_empty() {
+                continue;
+            }
             out.push(PathInfo {
-                adapter_id: luid_from(&p.targetInfo.adapterId),
+                adapter_id,
                 source_id: p.sourceInfo.id,
-                target_id: m.id,
+                target_id,
                 monitor_device_path: info.monitor_device_path,
                 friendly_name: info.friendly_name,
                 output_technology: info.output_technology,
                 connector_instance: info.connector_instance,
-                width: sig.activeSize.cx,
-                height: sig.activeSize.cy,
-                refresh_rate: refresh,
+                width: 0,
+                height: 0,
+                refresh_rate: 0.0,
+                active: false,
             });
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -413,7 +460,7 @@ pub fn set_hdr(uid: u32, enabled: bool) -> Result<(), String> {
 
 pub fn get_global_hdr() -> Result<bool, String> {
     for p in enumerate_paths()? {
-        if get_hdr(p.target_id)? {
+        if p.active && get_hdr(p.target_id)? {
             return Ok(true);
         }
     }
@@ -422,7 +469,9 @@ pub fn get_global_hdr() -> Result<bool, String> {
 
 pub fn set_global_hdr(enabled: bool) -> Result<(), String> {
     for p in enumerate_paths()? {
-        set_hdr(p.target_id, enabled)?;
+        if p.active {
+            set_hdr(p.target_id, enabled)?;
+        }
     }
     Ok(())
 }

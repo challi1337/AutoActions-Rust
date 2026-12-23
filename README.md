@@ -23,6 +23,8 @@ daemon running, so idle usage stays in the low megabytes.
 - Drag `.exe` files into the GUI to add them to the Apps list
 - Resolution, refresh-rate and color-depth dropdowns in display actions,
   populated from the selected monitor's supported modes
+- Displays tab lists inactive and virtual displays by friendly name, with
+  connected / not-connected status dots
 - Hot-reload of `UserSettings.json` — GUI edits apply without restarting the daemon
 - Optional run-on-boot (per-user Run key, no admin)
 - Reads the original `UserSettings.json` format unchanged
