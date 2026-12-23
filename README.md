@@ -1,0 +1,75 @@
+# AutoActions-Rust
+
+Rust port of [AutoActions](https://github.com/Squarelan/AutoActions) (C# / WPF).
+Per-game display, HDR, resolution, refresh-rate, audio-device and program
+actions, driven by a headless daemon with a tray icon.
+
+This is a single Rust binary. The daemon polls running processes and applies
+profile actions when a matched app starts, closes, gains or loses focus.
+The GUI is a separate, short-lived editor process: closing it leaves only the
+daemon running, so idle usage stays in the low megabytes.
+
+## Features
+
+- HDR on/off per display (direct DisplayConfig FFI, no DLL, no .NET runtime),
+  read-back verified
+- Resolution and refresh-rate changes
+- Run / Close programs (graceful WM_CLOSE first, force kill on request)
+- Default audio device switching (playback / recording)
+- UWP app launch and restart
+- Reference profiles
+- Hot-reload of `UserSettings.json` — GUI edits apply without restarting the daemon
+- Optional run-on-boot (per-user Run key, no admin)
+- Reads the original `UserSettings.json` format unchanged
+
+Not ported: color depth (NVIDIA-only in the original, needs NvAPI) and the
+GitHub updater.
+
+## Build from source
+
+Requirements: Windows 10/11, a Rust toolchain (stable, MSVC target).
+Install Rust from <https://rustup.rs> if needed.
+
+```powershell
+cd rust
+cargo build --release
+```
+
+The binary is `target/release/autoactions.exe`. Copy it anywhere; on first
+run it creates an empty `UserSettings.json` next to the exe.
+
+Checks:
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## Run
+
+| Command | Behavior |
+|---|---|
+| `autoactions.exe` (no args) | Daemon with tray icon + GUI editor |
+| `autoactions.exe daemon` | Headless daemon only (autostart uses this) |
+| `autoactions.exe ui` | GUI editor only |
+| `autoactions.exe autostart on\|off\|status` | Run-on-boot |
+| `autoactions.exe hdr get [uid]` / `hdr set on\|off` / `hdr info` | HDR state |
+| `autoactions.exe list-displays` | Enumerate displays |
+| `autoactions.exe check-config <path>` | Validate a config file |
+| `autoactions.exe audio list` | List audio devices |
+
+Daemon options: `--config <path>`, `--interval <ms>` (default 500),
+`--confirm-polls <n>` (default 2).
+
+## Releases
+
+Prebuilt `autoactions.exe` binaries are attached to the GitHub Releases
+page of this repository — download, run, done. No installer, no runtime
+dependencies.
+
+## Credits
+
+Original application: [AutoActions by Squarelan](https://github.com/Squarelan/AutoActions).
+This port reimplements its behavior in Rust; the config format is compatible
+with the original.

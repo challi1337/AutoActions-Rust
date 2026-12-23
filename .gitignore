@@ -1,0 +1,6 @@
+/target
+*.exe
+UserSettings.json
+pid.txt
+*.log
+/baseline
