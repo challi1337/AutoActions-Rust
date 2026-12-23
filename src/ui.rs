@@ -159,6 +159,17 @@ fn get_u32(v: &Value, key: &str) -> u32 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0) as u32
 }
 
+/// Display label for a stored ColorDepth: bits per channel for the
+/// values the drivers take, bits per pixel for legacy values left
+/// over from the old mode-derived dropdown.
+fn color_depth_label(d: u32) -> String {
+    match d {
+        0 => "not set".into(),
+        6 | 8 | 10 | 12 | 14 | 16 => format!("{d}-bit"),
+        _ => format!("{d} bpp"),
+    }
+}
+
 /// Resolution as (w, h) from "w, h" string or {Width, Height} object.
 fn get_resolution(v: &Value) -> (u32, u32) {
     match v.get("Resolution") {
@@ -226,6 +237,7 @@ fn display_editor(
     let action = &mut actions[idx];
     let mut removed = false;
     ui.horizontal(|ui| {
+        ui.label(RichText::new("Display action").color(PURPLE));
         let mut change_hdr = action
             .get("ChangeHDR")
             .and_then(Value::as_bool)
@@ -386,44 +398,31 @@ fn display_editor(
             set_bool(action, "ChangeColorDepth", change_cd);
             *dirty = true;
         }
-        let mut cd = get_u32(action, "ColorDepth");
+        let cd = get_u32(action, "ColorDepth");
         ui.add_enabled_ui(change_cd, |ui| {
-            if has_modes {
-                let mut depths: Vec<u32> = modes
-                    .iter()
-                    .filter(|m| m.bits_per_pel > 0)
-                    .map(|m| m.bits_per_pel)
-                    .collect();
-                depths.sort_unstable_by(|a, b| b.cmp(a));
-                depths.dedup();
-                if cd > 0 && !depths.contains(&cd) {
-                    depths.insert(0, cd);
-                }
-                let mut chosen_cd = cd;
-                ComboBox::new(("color_depth", event_key), "color depth")
-                    .selected_text(format!("{cd} bpp"))
-                    .show_ui(ui, |ui| {
-                        for d in depths {
-                            ui.selectable_value(&mut chosen_cd, d, format!("{d} bpp"));
-                        }
-                    });
-                if chosen_cd != cd {
-                    set_u32(action, "ColorDepth", chosen_cd);
-                    *dirty = true;
-                }
-            } else if ui
-                .add(egui::DragValue::new(&mut cd).range(0..=256))
-                .changed()
-            {
-                set_u32(action, "ColorDepth", cd);
+            // Fixed bits-per-channel list, independent of the
+            // display's mode table: the drivers (ADLX / NvAPI)
+            // take bpc, not bits per pixel. A stored legacy bpp
+            // value (e.g. 32) stays selectable so an old profile
+            // is not silently rewritten.
+            const BPC_OPTIONS: [u32; 6] = [6, 8, 10, 12, 14, 16];
+            let mut options: Vec<u32> = BPC_OPTIONS.to_vec();
+            if cd > 0 && !options.contains(&cd) {
+                options.insert(0, cd);
+            }
+            let mut chosen_cd = cd;
+            ComboBox::new(("color_depth", event_key), "color depth")
+                .selected_text(color_depth_label(cd))
+                .show_ui(ui, |ui| {
+                    for d in options {
+                        ui.selectable_value(&mut chosen_cd, d, color_depth_label(d));
+                    }
+                });
+            if chosen_cd != cd {
+                set_u32(action, "ColorDepth", chosen_cd);
                 *dirty = true;
             }
         });
-        ui.label(
-            RichText::new("(color depth: NVIDIA only)")
-                .color(GREY)
-                .small(),
-        );
     });
     false
 }
@@ -575,9 +574,21 @@ fn other_actions_editor(
     dirty: &mut bool,
 ) -> Option<usize> {
     let mut remove: Option<usize> = None;
+    // The first DisplayAction / AudioDeviceAction are edited by
+    // display_editor / audio_editor above; only later ones are extras.
+    let mut seen_display = false;
+    let mut seen_audio = false;
     for (idx, action) in actions.iter_mut().enumerate() {
         let kind = short_type(action);
         match kind.as_str() {
+            "DisplayAction" if !seen_display => {
+                seen_display = true;
+                continue;
+            }
+            "AudioDeviceAction" if !seen_audio => {
+                seen_audio = true;
+                continue;
+            }
             "RunProgramAction" => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Run program").color(PURPLE));
@@ -666,8 +677,32 @@ fn other_actions_editor(
                     }
                 });
             }
+            // Extras beyond the first DisplayAction / AudioDeviceAction
+            // (handled by the guards above). They run normally when the
+            // profile fires; shown read-only here.
+            "DisplayAction" | "AudioDeviceAction" => {
+                let label = if kind == "DisplayAction" {
+                    "Extra display action"
+                } else {
+                    "Extra audio device action"
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).color(PURPLE));
+                    if ui.button(RichText::new("×").color(RED)).clicked() {
+                        remove = Some(idx);
+                    }
+                });
+            }
             _ => {
-                ui.label(format!("{kind} (unknown action — preserved)"));
+                // Action type this build does not know (e.g. from a newer
+                // or older version). Kept byte-for-byte in the config on
+                // save; only removable here, not editable.
+                ui.horizontal(|ui| {
+                    ui.label(format!("{kind} (unknown action — kept as-is)"));
+                    if ui.button(RichText::new("×").color(RED)).clicked() {
+                        remove = Some(idx);
+                    }
+                });
             }
         }
     }
@@ -1246,6 +1281,13 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("AutoActions").color(PURPLE).strong());
                 ui.label("Rust port");
+                ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                if ui.button("Check for updates").clicked() {
+                    // Browser link only: no pings, no version checks.
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg("https://github.com/challi1337/AutoActions-Rust/releases")
+                        .spawn();
+                }
             });
             ui.horizontal(|ui| {
                 for (tab, label) in [

@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod adlx;
 mod audio;
 mod autostart;
 mod config;
 mod display;
 mod hdr;
+mod nvapi;
 mod tracker;
 mod tray;
 mod ui;

@@ -193,13 +193,24 @@ impl<'a> Runner<'a> {
             }
         }
         if d.change_color_depth {
-            // Original reaches color depth only through the NVIDIA
-            // DisplayManager (NvAPI); the generic manager throws. NvAPI
-            // FFI is not ported — reported, not silently dropped.
-            log.push(format!(
-                "ColorDepth {} for UID {}: NVIDIA-only (NvAPI) in the original; not implemented",
-                d.color_depth, d.display_uid
-            ));
+            // Color depth is per-display and vendor-specific: NvAPI
+            // for NVIDIA, ADLX for AMD. Try NVIDIA first, then AMD;
+            // surface both errors if neither accepts the display.
+            if d.display_uid == hdr::ALL_DISPLAYS_UID {
+                log.push("ColorDepth: skipped (AllDisplays; color depth is per-display)".into());
+            } else {
+                match crate::nvapi::set_color_depth(d.display_uid, d.color_depth) {
+                    Ok(msg) => log.push(msg),
+                    Err(nv_err) => match crate::adlx::set_color_depth(d.display_uid, d.color_depth)
+                    {
+                        Ok(msg) => log.push(msg),
+                        Err(amd_err) => log.push(format!(
+                            "ColorDepth {} for UID {}: NVIDIA: {nv_err}; AMD: {amd_err}",
+                            d.color_depth, d.display_uid
+                        )),
+                    },
+                }
+            }
         }
         log
     }

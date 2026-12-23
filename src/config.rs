@@ -71,7 +71,7 @@ pub struct DisplayAction {
     pub enable_hdr: bool,
     pub resolution: (u32, u32),
     pub refresh_rate: u32,
-    pub color_depth: u32, // raw enum value; NVIDIA-only execution (see actions.rs)
+    pub color_depth: u32, // bits per channel (6, 8, 10, 12, 14, 16); legacy bpp values mapped by adlx/nvapi
 }
 
 #[derive(Debug, Clone, Default)]

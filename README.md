@@ -29,8 +29,8 @@ daemon running, so idle usage stays in the low megabytes.
 - Optional run-on-boot (per-user Run key, no admin)
 - Reads the original `UserSettings.json` format unchanged
 
-Not ported: color depth (NVIDIA-only in the original, needs NvAPI) and the
-GitHub updater.
+Color depth is handled per vendor: AMD via ADLX, NVIDIA via NvAPI.
+Not ported: the GitHub updater.
 
 ## Build from source
 
