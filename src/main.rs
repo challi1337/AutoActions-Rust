@@ -37,7 +37,10 @@ fn default_config_path() -> std::path::PathBuf {
 
 fn cmd_daemon(args: &[String], open_gui: bool) -> i32 {
     let mut cfg = default_config_path();
-    let mut interval_ms = 500u64;
+    // --interval overrides the config global (DaemonPollIntervalMs), which
+    // itself falls back to the compiled default 500 ms. Per-profile and
+    // per-app overrides (PollIntervalMs) win over both.
+    let mut cli_interval: Option<u32> = None;
     let mut confirm_polls = 2u32;
     let mut i = 0;
     while i < args.len() {
@@ -47,7 +50,7 @@ fn cmd_daemon(args: &[String], open_gui: bool) -> i32 {
                 i += 2;
             }
             "--interval" if i + 1 < args.len() => {
-                interval_ms = args[i + 1].parse().unwrap_or(500);
+                cli_interval = args[i + 1].parse().ok();
                 i += 2;
             }
             "--confirm-polls" if i + 1 < args.len() => {
@@ -93,6 +96,9 @@ fn cmd_daemon(args: &[String], open_gui: bool) -> i32 {
     // helper-process blips; --confirm-polls 1 restores original behavior).
     let mut confirmed: Vec<bool> = vec![false; settings.assignments.len()];
     let mut streaks: Vec<u32> = vec![0; settings.assignments.len()];
+    // Next time each assignment may be polled. Assignments poll at their
+    // own effective interval; the loop ticks at the fastest one.
+    let mut next_check: Vec<Instant> = vec![Instant::now(); settings.assignments.len()];
     let mut last_mtime = std::fs::metadata(&cfg).and_then(|m| m.modified()).ok();
     loop {
         // Hot-reload: UI edits take effect without restarting the daemon.
@@ -105,6 +111,7 @@ fn cmd_daemon(args: &[String], open_gui: bool) -> i32 {
                     states = vec![tracker::ApplicationState::None; settings.assignments.len()];
                     confirmed = vec![false; settings.assignments.len()];
                     streaks = vec![0; settings.assignments.len()];
+                    next_check = vec![Instant::now(); settings.assignments.len()];
                     println!(
                         "reloaded {} profiles, {} assignments from {}",
                         settings.profiles.len(),
@@ -114,10 +121,27 @@ fn cmd_daemon(args: &[String], open_gui: bool) -> i32 {
                 }
             }
         }
+        // Base interval: CLI --interval, else config global, else 500 ms.
+        let base_interval = cli_interval.unwrap_or_else(|| settings.global_interval_ms());
+        // Loop tick: the fastest effective interval among assignments.
+        let tick_ms = settings
+            .assignments
+            .iter()
+            .map(|a| settings.effective_interval_ms(a, base_interval))
+            .min()
+            .unwrap_or(base_interval);
         let mut runner = actions::Runner::new(&settings);
         let processes = watcher::list_processes();
         let fg = watcher::foreground_pid();
+        let now = Instant::now();
         for (idx, assignment) in settings.assignments.iter().enumerate() {
+            if now < next_check[idx] {
+                continue;
+            }
+            next_check[idx] = now
+                + std::time::Duration::from_millis(
+                    settings.effective_interval_ms(assignment, base_interval) as u64,
+                );
             let app = tracker::ApplicationMatcher {
                 application_name: &assignment.application.application_name,
                 is_uwp: assignment.application.is_uwp,
@@ -169,7 +193,7 @@ fn cmd_daemon(args: &[String], open_gui: bool) -> i32 {
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        std::thread::sleep(std::time::Duration::from_millis(tick_ms as u64));
     }
 }
 

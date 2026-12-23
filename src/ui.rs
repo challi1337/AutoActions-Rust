@@ -1,9 +1,10 @@
 //! Desktop UI (egui). Edits `UserSettings.json` as a raw `Value` so
 //! unknown fields survive; the headless daemon hot-reloads on save.
-//! Dark + purple theme. The daemon itself is not embedded here.
+//! Dark grey theme. The daemon itself is not embedded here.
 
 use eframe::egui::{
-    self, Color32, ComboBox, Context, RichText, TextEdit, ViewportBuilder, Visuals, Widget,
+    self, Color32, ComboBox, Context, DragValue, RichText, TextEdit, Ui, ViewportBuilder, Visuals,
+    Widget,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -12,14 +13,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{audio, autostart, config, display, hdr, watcher};
 
-const PURPLE: Color32 = Color32::from_rgb(0x9d, 0x6b, 0xff);
-const PURPLE_DARK: Color32 = Color32::from_rgb(0x6d, 0x4a, 0xc2);
-const BG: Color32 = Color32::from_rgb(0x14, 0x10, 0x22);
-const PANEL: Color32 = Color32::from_rgb(0x1e, 0x17, 0x30);
-const PANEL2: Color32 = Color32::from_rgb(0x26, 0x1f, 0x3d);
+const ACCENT: Color32 = Color32::from_gray(230);
+const ACCENT_DARK: Color32 = Color32::from_gray(88);
+const BG: Color32 = Color32::from_gray(26);
+const PANEL: Color32 = Color32::from_gray(36);
+const PANEL2: Color32 = Color32::from_gray(46);
+const ROW_EVEN: Color32 = Color32::from_gray(34);
+const ROW_ODD: Color32 = Color32::from_gray(48);
 const GREEN: Color32 = Color32::from_rgb(0x4c, 0xd6, 0x8a);
 const RED: Color32 = Color32::from_rgb(0xe5, 0x55, 0x55);
-const GREY: Color32 = Color32::from_rgb(0x8a, 0x83, 0xa0);
+const GREY: Color32 = Color32::from_gray(166);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -102,6 +105,10 @@ struct App {
     audio_playback: Vec<(String, String, String)>, // (guid, friendly name, device id)
     audio_record: Vec<(String, String, String)>,
     audio_loaded: bool,
+    /// Reaction-speed dropdown selection per widget key ("global",
+    /// "profile", "app:<row>"): (dropdown index, custom ms). Persists
+    /// across frames so Custom stays visible until a preset is picked.
+    interval_modes: std::collections::HashMap<String, (usize, u32)>,
 }
 
 static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +175,81 @@ fn color_depth_label(d: u32) -> String {
         6 | 8 | 10 | 12 | 14 | 16 => format!("{d}-bit"),
         _ => format!("{d} bpp"),
     }
+}
+
+/// Reaction-speed (daemon poll interval) presets in ms, by dropdown index:
+/// 0 Default, 1 Faster, 2 Slower. Index 3 is Custom.
+const INTERVAL_PRESETS: [u32; 3] = [500, 250, 750];
+
+fn interval_preset_index(v: u32) -> usize {
+    match v {
+        500 => 0,
+        250 => 1,
+        750 => 2,
+        _ => 3,
+    }
+}
+
+const INTERVAL_LABELS: [&str; 4] = [
+    "Default (500 ms)",
+    "Faster (250 ms)",
+    "Slower (750 ms)",
+    "Custom",
+];
+
+/// Reaction-speed dropdown. Returns the selected ms value and sets
+/// `changed` when it differs from `current`. Disabled renders greyed out
+/// and returns `current` unchanged. Picking Custom reveals a numeric
+/// field (50–5000 ms); any non-preset stored value starts in Custom.
+///
+/// Selection state lives in `modes` (key → (dropdown index, custom ms)):
+/// without it, Custom would snap back to a preset next frame because the
+/// stored value alone can't tell "Default 500" from "Custom 500".
+fn interval_selector(
+    ui: &mut Ui,
+    key: &str,
+    modes: &mut std::collections::HashMap<String, (usize, u32)>,
+    current: u32,
+    enabled: bool,
+    changed: &mut bool,
+) -> u32 {
+    let (mut idx, mut custom) = modes
+        .get(key)
+        .copied()
+        .unwrap_or_else(|| (interval_preset_index(current), current));
+    let mut result = current;
+    ui.add_enabled_ui(enabled, |ui| {
+        ComboBox::new(key, "reaction speed")
+            .selected_text(if idx == 3 {
+                format!("Custom ({custom} ms)")
+            } else {
+                INTERVAL_LABELS[idx].to_string()
+            })
+            .show_ui(ui, |ui| {
+                for (i, label) in INTERVAL_LABELS.iter().enumerate() {
+                    ui.selectable_value(&mut idx, i, *label);
+                }
+            });
+        if idx != interval_preset_index(current) {
+            result = if idx == 3 {
+                custom
+            } else {
+                INTERVAL_PRESETS[idx]
+            };
+        }
+        if idx == 3
+            && ui
+                .add(DragValue::new(&mut custom).range(50..=5000).suffix(" ms"))
+                .changed()
+        {
+            result = custom;
+        }
+    });
+    modes.insert(key.to_string(), (idx, custom));
+    if result != current {
+        *changed = true;
+    }
+    result
 }
 
 /// Resolution as (w, h) from "w, h" string or {Width, Height} object.
@@ -237,7 +319,7 @@ fn display_editor(
     let action = &mut actions[idx];
     let mut removed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Display action").color(PURPLE));
+        ui.label(RichText::new("Display action").color(ACCENT));
         let mut change_hdr = action
             .get("ChangeHDR")
             .and_then(Value::as_bool)
@@ -591,7 +673,7 @@ fn other_actions_editor(
             }
             "RunProgramAction" => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Run program").color(PURPLE));
+                    ui.label(RichText::new("Run program").color(ACCENT));
                     let mut fp = get_str(action, "FilePath").to_string();
                     if TextEdit::singleline(&mut fp)
                         .hint_text("C:\\path\\app.exe")
@@ -627,7 +709,7 @@ fn other_actions_editor(
             }
             "CloseProgramAction" => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Close program").color(PURPLE));
+                    ui.label(RichText::new("Close program").color(ACCENT));
                     let mut name = get_str(action, "ProcessName").to_string();
                     if TextEdit::singleline(&mut name)
                         .hint_text("process name")
@@ -653,7 +735,7 @@ fn other_actions_editor(
             }
             "ReferenceProfileAction" => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Reference profile").color(PURPLE));
+                    ui.label(RichText::new("Reference profile").color(ACCENT));
                     let cur = get_str(action, "ReferenceGuid").to_string();
                     let mut chosen = cur.clone();
                     let selected = profiles
@@ -687,7 +769,7 @@ fn other_actions_editor(
                     "Extra audio device action"
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).color(PURPLE));
+                    ui.label(RichText::new(label).color(ACCENT));
                     if ui.button(RichText::new("×").color(RED)).clicked() {
                         remove = Some(idx);
                     }
@@ -741,13 +823,14 @@ impl App {
         visuals.window_fill = PANEL;
         visuals.panel_fill = PANEL;
         visuals.extreme_bg_color = BG;
-        visuals.selection.bg_fill = PURPLE_DARK;
-        visuals.hyperlink_color = PURPLE;
+        visuals.override_text_color = Some(Color32::from_gray(242));
+        visuals.selection.bg_fill = ACCENT_DARK;
+        visuals.hyperlink_color = ACCENT;
         visuals.weak_text_color = Some(GREY);
         visuals.widgets.inactive.bg_fill = PANEL2;
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x33, 0x2a, 0x52);
-        visuals.widgets.active.bg_fill = PURPLE_DARK;
-        visuals.widgets.open.bg_fill = PURPLE_DARK;
+        visuals.widgets.hovered.bg_fill = Color32::from_gray(61);
+        visuals.widgets.active.bg_fill = ACCENT_DARK;
+        visuals.widgets.open.bg_fill = ACCENT_DARK;
         cc.egui_ctx.set_visuals(visuals);
         cc.egui_ctx
             .style_mut(|s| s.spacing.item_spacing = egui::vec2(8.0, 6.0));
@@ -771,6 +854,7 @@ impl App {
             audio_playback: Vec::new(),
             audio_record: Vec::new(),
             audio_loaded: false,
+            interval_modes: std::collections::HashMap::new(),
         };
         app.refresh_running();
         app.refresh_displays();
@@ -945,119 +1029,163 @@ impl App {
             let a = &mut arr(&mut self.root, "ApplicationProfileAssignments")[i];
             let mut changed = false;
             let mut is_uwp = false;
-            ui.horizontal(|ui| {
-                let name = a
-                    .get("Application")
-                    .and_then(|x| x.get("ApplicationName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let running = !name.is_empty()
-                    && self.running.iter().any(|r| r == &name.to_ascii_lowercase());
-                ui.label(
-                    RichText::new(if running { "●" } else { "○" }).color(if running {
-                        GREEN
-                    } else {
-                        GREY
-                    }),
-                );
-                is_uwp = a
-                    .get("Application")
-                    .and_then(|x| x.get("IsUWP"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(o) = a.get_mut("Application").and_then(Value::as_object_mut) {
-                    let mut uwp = o.get("IsUWP").and_then(Value::as_bool).unwrap_or(false);
-                    if ui.checkbox(&mut uwp, "UWP").changed() {
-                        o.insert("IsUWP".into(), Value::Bool(uwp));
-                        is_uwp = uwp;
-                        changed = true;
-                    }
-                    let mut s = o
-                        .get("ApplicationName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let s_changed = TextEdit::singleline(&mut s)
-                        .hint_text("process name")
-                        .desired_width(130.0)
-                        .ui(ui)
-                        .changed();
-                    if s_changed {
-                        o.insert("ApplicationName".into(), Value::String(s));
-                        changed = true;
-                    }
-                    if !uwp {
-                        let mut p = o
-                            .get("ApplicationFilePath")
+            egui::Frame::new()
+                .fill(if i % 2 == 0 { ROW_EVEN } else { ROW_ODD })
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let name = a
+                            .get("Application")
+                            .and_then(|x| x.get("ApplicationName"))
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let p_changed = TextEdit::singleline(&mut p)
-                            .hint_text("F:\\path\\app.exe")
-                            .desired_width(260.0)
-                            .ui(ui)
-                            .changed();
-                        if p_changed {
-                            o.insert("ApplicationFilePath".into(), Value::String(p));
-                            changed = true;
-                        }
-                    }
-                }
-                let cur_guid = get_str(a, "ProfileGUID").to_string();
-                let mut sel = cur_guid.clone();
-                // Unique id salt per row: ComboBox::from_label("profile") gives
-                // every row the same egui id, so the popup state is shared and
-                // only the last row responds.
-                ComboBox::new(("profile", i), "profile")
-                    .selected_text(
-                        profiles
-                            .iter()
-                            .find(|(g, _)| *g == cur_guid)
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| "— none —".into()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (g, n) in &profiles {
-                            ui.selectable_value(&mut sel, g.clone(), n);
-                        }
-                    });
-                if sel != cur_guid {
-                    set_str(a, "ProfileGUID", &sel);
-                    changed = true;
-                }
-                if ui
-                    .button(RichText::new("×").color(RED))
-                    .on_hover_text("Remove")
-                    .clicked()
-                {
-                    remove = Some(i);
-                }
-            });
-            if is_uwp {
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    if let Some(o) = a.get_mut("Application").and_then(Value::as_object_mut) {
-                        for (key, hint, w) in [
-                            ("UWPIdentity", "UWPIdentity", 200.0),
-                            ("UWPFamilyPackageName", "UWPFamilyPackageName", 280.0),
-                            ("UWPApplicationID", "UWPApplicationID", 140.0),
-                        ] {
-                            let mut s =
-                                o.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-                            if TextEdit::singleline(&mut s)
-                                .hint_text(hint)
-                                .desired_width(w)
-                                .ui(ui)
-                                .changed()
-                            {
-                                o.insert(key.into(), Value::String(s));
+                        let running = !name.is_empty()
+                            && self.running.iter().any(|r| r == &name.to_ascii_lowercase());
+                        ui.label(
+                            RichText::new(if running { "●" } else { "○" }).color(if running {
+                                GREEN
+                            } else {
+                                GREY
+                            }),
+                        );
+                        is_uwp = a
+                            .get("Application")
+                            .and_then(|x| x.get("IsUWP"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if let Some(o) = a.get_mut("Application").and_then(Value::as_object_mut) {
+                            let mut uwp = o.get("IsUWP").and_then(Value::as_bool).unwrap_or(false);
+                            if ui.checkbox(&mut uwp, "UWP").changed() {
+                                o.insert("IsUWP".into(), Value::Bool(uwp));
+                                is_uwp = uwp;
                                 changed = true;
                             }
+                            let mut s = o
+                                .get("ApplicationName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let s_changed = TextEdit::singleline(&mut s)
+                                .hint_text("process name")
+                                .desired_width(130.0)
+                                .ui(ui)
+                                .changed();
+                            if s_changed {
+                                o.insert("ApplicationName".into(), Value::String(s));
+                                changed = true;
+                            }
+                            if !uwp {
+                                let mut p = o
+                                    .get("ApplicationFilePath")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let p_changed = TextEdit::singleline(&mut p)
+                                    .hint_text("F:\\path\\app.exe")
+                                    .desired_width(260.0)
+                                    .ui(ui)
+                                    .changed();
+                                if p_changed {
+                                    o.insert("ApplicationFilePath".into(), Value::String(p));
+                                    changed = true;
+                                }
+                            }
                         }
+                        let cur_guid = get_str(a, "ProfileGUID").to_string();
+                        let mut sel = cur_guid.clone();
+                        // Unique id salt per row: ComboBox::from_label("profile") gives
+                        // every row the same egui id, so the popup state is shared and
+                        // only the last row responds.
+                        ComboBox::new(("profile", i), "profile")
+                            .selected_text(
+                                profiles
+                                    .iter()
+                                    .find(|(g, _)| *g == cur_guid)
+                                    .map(|(_, n)| n.clone())
+                                    .unwrap_or_else(|| "— none —".into()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (g, n) in &profiles {
+                                    ui.selectable_value(&mut sel, g.clone(), n);
+                                }
+                            });
+                        if sel != cur_guid {
+                            set_str(a, "ProfileGUID", &sel);
+                            changed = true;
+                        }
+                        if ui
+                            .button(RichText::new("×").color(RED))
+                            .on_hover_text("Remove")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                    // Per-app reaction speed. Tick box = override; unticked
+                    // removes the key and the app inherits profile, then Settings.
+                    let mut app_override = a.get("PollIntervalMs").is_some();
+                    let mode_key = format!("app:{i}");
+                    let modes = &mut self.interval_modes;
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        if ui
+                            .checkbox(&mut app_override, "Custom reaction speed")
+                            .changed()
+                        {
+                            modes.remove(&mode_key);
+                            if app_override {
+                                set_u32(a, "PollIntervalMs", 500);
+                            } else if let Some(o) = a.as_object_mut() {
+                                o.remove("PollIntervalMs");
+                            }
+                            changed = true;
+                        }
+                        let mut interval_changed = false;
+                        let current = get_u32(a, "PollIntervalMs");
+                        let current = if current == 0 { 500 } else { current };
+                        let v = interval_selector(
+                            ui,
+                            &mode_key,
+                            modes,
+                            current,
+                            app_override,
+                            &mut interval_changed,
+                        );
+                        if interval_changed {
+                            set_u32(a, "PollIntervalMs", v);
+                            changed = true;
+                        }
+                    });
+                    if is_uwp {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            if let Some(o) = a.get_mut("Application").and_then(Value::as_object_mut)
+                            {
+                                for (key, hint, w) in [
+                                    ("UWPIdentity", "UWPIdentity", 200.0),
+                                    ("UWPFamilyPackageName", "UWPFamilyPackageName", 280.0),
+                                    ("UWPApplicationID", "UWPApplicationID", 140.0),
+                                ] {
+                                    let mut s = o
+                                        .get(key)
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if TextEdit::singleline(&mut s)
+                                        .hint_text(hint)
+                                        .desired_width(w)
+                                        .ui(ui)
+                                        .changed()
+                                    {
+                                        o.insert(key.into(), Value::String(s));
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
                     }
                 });
-            }
             if changed {
                 self.dirty = true;
             }
@@ -1085,7 +1213,7 @@ impl App {
         let Some(actions) = actions else {
             return;
         };
-        egui::CollapsingHeader::new(RichText::new(label).color(PURPLE).strong())
+        egui::CollapsingHeader::new(RichText::new(label).color(ACCENT).strong())
             .default_open(event_key == "ApplicationStarted")
             .show(ui, |ui| {
                 display_editor(ui, actions, event_key, &displays, &mut self.dirty);
@@ -1165,6 +1293,32 @@ impl App {
                 set_bool(p, "RestartApplication", restart);
                 self.dirty = true;
             }
+            // Per-profile reaction speed. Tick box = override; unticked
+            // removes the key and the profile inherits Settings.
+            let mut override_on = p.get("PollIntervalMs").is_some();
+            let modes = &mut self.interval_modes;
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut override_on, "Custom reaction speed")
+                    .changed()
+                {
+                    modes.remove("profile");
+                    if override_on {
+                        set_u32(p, "PollIntervalMs", 500);
+                    } else if let Some(o) = p.as_object_mut() {
+                        o.remove("PollIntervalMs");
+                    }
+                    self.dirty = true;
+                }
+                let mut changed = false;
+                let current = get_u32(p, "PollIntervalMs");
+                let current = if current == 0 { 500 } else { current };
+                let v = interval_selector(ui, "profile", modes, current, override_on, &mut changed);
+                if changed {
+                    set_u32(p, "PollIntervalMs", v);
+                    self.dirty = true;
+                }
+            });
         }
         ui.separator();
         self.event_editor(ui, "ApplicationStarted", "On start");
@@ -1192,7 +1346,7 @@ impl App {
                 } else if d.active {
                     match d.hdr {
                         Some(true) => {
-                            ui.label(RichText::new("HDR on").color(PURPLE));
+                            ui.label(RichText::new("HDR on").color(ACCENT));
                         }
                         Some(false) => {
                             ui.label(RichText::new("HDR off").color(GREY));
@@ -1242,7 +1396,27 @@ impl App {
             }
         }
         ui.separator();
-        ui.label("Daemon poll interval and confirm-polls are set on the `daemon` command line (defaults 500 ms / 2).");
+        ui.horizontal(|ui| {
+            ui.label("Reaction speed");
+            let mut changed = false;
+            let current = get_u32(&self.root, "DaemonPollIntervalMs");
+            // 0/absent means "not set" → Default (500 ms) shows selected.
+            let current = if current == 0 { 500 } else { current };
+            let v = interval_selector(
+                ui,
+                "global",
+                &mut self.interval_modes,
+                current,
+                true,
+                &mut changed,
+            );
+            if changed {
+                set_u32(&mut self.root, "DaemonPollIntervalMs", v);
+                self.dirty = true;
+            }
+        });
+        ui.label("How fast the daemon reacts to an app starting. Profile and app overrides win over this.");
+        ui.label("Confirm-polls are still set on the `daemon` command line (default 2).");
         ui.label("HDR actions apply per display UID; the All-displays sentinel is skipped by auto actions.");
     }
 }
@@ -1279,7 +1453,7 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(RichText::new("AutoActions").color(PURPLE).strong());
+                ui.heading(RichText::new("AutoActions").color(ACCENT).strong());
                 ui.label("Rust port");
                 ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
                 if ui.button("Check for updates").clicked() {
@@ -1302,15 +1476,19 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.dirty {
-                        ui.label(RichText::new("Unsaved changes").color(PURPLE));
+                        ui.label(RichText::new("Unsaved changes").color(ACCENT));
                     }
                     let save_btn = ui.add(
                         egui::Button::new(
                             RichText::new(if self.dirty { "Save (Ctrl+S)" } else { "Save" })
-                                .color(Color32::WHITE)
+                                .color(if self.dirty {
+                                    Color32::from_gray(26)
+                                } else {
+                                    Color32::WHITE
+                                })
                                 .strong(),
                         )
-                        .fill(if self.dirty { PURPLE } else { PURPLE_DARK })
+                        .fill(if self.dirty { ACCENT } else { ACCENT_DARK })
                         .min_size(egui::vec2(110.0, 30.0)),
                     );
                     if save_btn.clicked()

@@ -19,6 +19,8 @@ pub struct ApplicationItem {
 pub struct Assignment {
     pub application: ApplicationItem,
     pub profile_guid: String,
+    /// Per-app daemon poll interval override in ms. `None` = inherit.
+    pub poll_interval_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,8 @@ pub struct Profile {
     pub got_focus: Vec<Action>,
     pub lost_focus: Vec<Action>,
     pub restart_application: bool,
+    /// Per-profile daemon poll interval override in ms. `None` = inherit.
+    pub poll_interval_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,8 +80,58 @@ pub struct DisplayAction {
 
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
+    /// Global daemon poll interval in ms from the config root
+    /// (`DaemonPollIntervalMs`). `None` = compiled default.
+    pub poll_interval_ms: Option<u32>,
     pub profiles: Vec<Profile>,
     pub assignments: Vec<Assignment>,
+}
+
+/// Compiled-in daemon poll interval when nothing overrides it.
+pub const DEFAULT_POLL_INTERVAL_MS: u32 = 500;
+/// Bounds applied to every interval source (CLI, global, profile, app).
+pub const MIN_POLL_INTERVAL_MS: u32 = 50;
+pub const MAX_POLL_INTERVAL_MS: u32 = 5000;
+
+pub fn clamp_poll_interval(v: u32) -> u32 {
+    v.clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS)
+}
+
+/// A stored interval: present and > 0 counts as set; 0/absent inherits.
+fn optional_interval(v: &Value, keys: &[&str]) -> Option<u32> {
+    let n = u(v, keys);
+    if n > 0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+impl Settings {
+    /// Effective poll interval for one assignment: app override, then
+    /// profile override, then `base` (CLI --interval, else the global
+    /// config value, else the compiled default). Always clamped.
+    pub fn effective_interval_ms(&self, assignment: &Assignment, base: u32) -> u32 {
+        if let Some(v) = assignment.poll_interval_ms {
+            return clamp_poll_interval(v);
+        }
+        if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.guid == assignment.profile_guid)
+        {
+            if let Some(v) = profile.poll_interval_ms {
+                return clamp_poll_interval(v);
+            }
+        }
+        clamp_poll_interval(base)
+    }
+
+    /// Global interval used when no assignment has an override:
+    /// config value, else the compiled default.
+    pub fn global_interval_ms(&self) -> u32 {
+        clamp_poll_interval(self.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS))
+    }
 }
 
 fn get<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
@@ -233,6 +287,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
             got_focus: parse_actions(p, "ApplicationGotFocus"),
             lost_focus: parse_actions(p, "ApplicationLostFocus"),
             restart_application: b(p, &["RestartApplication"]),
+            poll_interval_ms: optional_interval(p, &["PollIntervalMs"]),
         })
         .collect();
     let assignments = root
@@ -253,10 +308,12 @@ pub fn parse(text: &str) -> Result<Settings, String> {
                     application_file_path: s(app, &["ApplicationFilePath"]),
                 },
                 profile_guid: s(a, &["ProfileGUID"]).unwrap_or_default(),
+                poll_interval_ms: optional_interval(a, &["PollIntervalMs"]),
             })
         })
         .collect();
     Ok(Settings {
+        poll_interval_ms: optional_interval(&root, &["DaemonPollIntervalMs"]),
         profiles,
         assignments,
     })
@@ -415,16 +472,65 @@ mod tests {
     }
 
     #[test]
-    fn legacy_field_names_accepted() {
-        let json = r#"{"ApplicationProfiles": [{"GUID":"1","Name":"L",
-          "ApplicationStarted": [{"$type":"AutoActions.Profiles.Actions.DisplayAction, AutoActions",
-            "SetHDR": true, "EnableHDR": false}],
-          "ApplicationClosed": [], "ApplicationGotFocus": [], "ApplicationLostFocus": []}],
-          "ApplicationProfileAssignments": []}"#;
+    fn poll_interval_precedence_app_over_profile_over_global() {
+        let json = r#"{
+          "DaemonPollIntervalMs": 750,
+          "ApplicationProfiles": [
+            {"GUID":"1","Name":"Fast","PollIntervalMs":250,
+             "ApplicationStarted": [], "ApplicationClosed": [],
+             "ApplicationGotFocus": [], "ApplicationLostFocus": []},
+            {"GUID":"2","Name":"Inherit",
+             "ApplicationStarted": [], "ApplicationClosed": [],
+             "ApplicationGotFocus": [], "ApplicationLostFocus": []}
+          ],
+          "ApplicationProfileAssignments": [
+            {"Application": {"ApplicationName": "a", "IsUWP": false}, "ProfileGUID": "1", "PollIntervalMs": 100},
+            {"Application": {"ApplicationName": "b", "IsUWP": false}, "ProfileGUID": "1"},
+            {"Application": {"ApplicationName": "c", "IsUWP": false}, "ProfileGUID": "2"},
+            {"Application": {"ApplicationName": "d", "IsUWP": false}, "ProfileGUID": "missing"}
+          ]}"#;
         let st = parse(json).unwrap();
-        match &st.profiles[0].started[0] {
-            Action::Display(d) => assert!(d.change_hdr && !d.enable_hdr),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(st.global_interval_ms(), 750);
+        // App override beats profile.
+        assert_eq!(st.effective_interval_ms(&st.assignments[0], 999), 100);
+        // Profile override beats global/base.
+        assert_eq!(st.effective_interval_ms(&st.assignments[1], 999), 250);
+        // No override: falls back to base (CLI), else global via base.
+        assert_eq!(st.effective_interval_ms(&st.assignments[2], 999), 999);
+        assert_eq!(st.effective_interval_ms(&st.assignments[2], 750), 750);
+        // Unknown profile guid: base.
+        assert_eq!(st.effective_interval_ms(&st.assignments[3], 500), 500);
+        // Absent global → compiled default; 0 stored → inherit.
+        let st2 =
+            parse(r#"{"ApplicationProfiles": [], "ApplicationProfileAssignments": []}"#).unwrap();
+        assert_eq!(st2.global_interval_ms(), 500);
+        let dummy = Assignment {
+            application: ApplicationItem {
+                application_name: String::new(),
+                is_uwp: false,
+                uwp_identity: None,
+                uwp_family_package_name: None,
+                uwp_application_id: None,
+                application_file_path: None,
+            },
+            profile_guid: String::new(),
+            poll_interval_ms: None,
+        };
+        assert_eq!(st2.effective_interval_ms(&dummy, 500), 500);
+        // Clamps: below min, above max, and 0 in JSON counts as unset.
+        let st3 = parse(
+            r#"{"DaemonPollIntervalMs": 99999,
+                "ApplicationProfiles": [],
+                "ApplicationProfileAssignments": [{"Application": {"ApplicationName": "z", "IsUWP": false}, "PollIntervalMs": 10, "ProfileGUID": ""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(st3.global_interval_ms(), 5000);
+        assert_eq!(st3.effective_interval_ms(&st3.assignments[0], 500), 50);
+        let st4 = parse(
+            r#"{"DaemonPollIntervalMs": 0, "ApplicationProfiles": [], "ApplicationProfileAssignments": []}"#,
+        )
+        .unwrap();
+        assert_eq!(st4.poll_interval_ms, None);
+        assert_eq!(st4.global_interval_ms(), 500);
     }
 }

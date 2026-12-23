@@ -9,6 +9,39 @@ profile actions when a matched app starts, closes, gains or loses focus.
 The GUI is a separate, short-lived editor process: closing it leaves only the
 daemon running, so idle usage stays in the low megabytes.
 
+## Why a Rust port?
+
+The original is a C# / WPF application on the .NET runtime: a 209 MB,
+513-file install, an always-on UI process, and HDR switches routed through a
+helper DLL over P/Invoke. The port keeps the behavior and the
+`UserSettings.json` format, but drops the runtime and the always-on UI:
+
+- One self-contained native binary — no .NET runtime, no installer.
+- A headless daemon owns the detection loop; the GUI is only launched when
+  you click the tray icon.
+- HDR goes straight through DisplayConfig FFI instead of the DLL hop, and
+  the fixed 100 ms sleep after display actions is replaced by read-back
+  polling until the state actually lands.
+
+## Performance
+
+Measured during the port on Windows 11 (original: AutoActions 1.11.2 x64,
+left running; full details and reproduction in [BENCH.md](BENCH.md)):
+
+| | Original | Rust port |
+|---|---|---|
+| Install | 209 MB, 513 files | 336 KB single exe |
+| Idle working set | 255–260 MB | 6.8 MB |
+| Idle private memory | 164–180 MB | 1.28 MB |
+
+That's roughly 37× less working set and 128× less private memory. HDR reads
+land in the same tens of microseconds as the original's DLL path; HDR flips
+are dominated by the driver applying the change asynchronously either way,
+but the port verifies the new state instead of sleeping a fixed 100 ms and
+hoping. As of 0.3.1 the daemon idles at ~2.3 MB private memory and
+~0.19 s of CPU per 15 s — the binary has grown with features, the footprint
+has not.
+
 ## Features
 
 - HDR on/off per display (direct DisplayConfig FFI, no DLL, no .NET runtime),
@@ -26,6 +59,8 @@ daemon running, so idle usage stays in the low megabytes.
 - Displays tab lists inactive and virtual displays by friendly name, with
   connected / not-connected status dots
 - Hot-reload of `UserSettings.json` — GUI edits apply without restarting the daemon
+- Configurable daemon reaction speed: global default in Settings, overridable
+  per profile and per app (50–5000 ms, presets or custom value)
 - Optional run-on-boot (per-user Run key, no admin)
 - Reads the original `UserSettings.json` format unchanged
 
@@ -90,8 +125,8 @@ cargo test
 | `autoactions.exe check-config <path>` | Validate a config file |
 | `autoactions.exe audio list` | List audio devices |
 
-Daemon options: `--config <path>`, `--interval <ms>` (default 500),
-`--confirm-polls <n>` (default 2).
+Daemon options: `--config <path>`, `--interval <ms>` (default 500; overrides
+the Settings value), `--confirm-polls <n>` (default 2).
 
 ## Releases
 
