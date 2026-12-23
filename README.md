@@ -32,6 +32,30 @@ daemon running, so idle usage stays in the low megabytes.
 Color depth is handled per vendor: AMD via ADLX, NVIDIA via NvAPI.
 Not ported: the GitHub updater.
 
+## Personal philosophy
+
+This project is built with heavy AI assistance, and proudly so. The code is
+reviewed, tested and driven by a human, but the heavy lifting — research,
+implementation, iteration — is done with AI. That is not a footnote; it is
+how this project exists at all.
+
+The rest of the philosophy is about restraint:
+
+- **No telemetry. Ever.** Nothing is collected, nothing is phoned home,
+  nothing is tracked. Your settings file stays on your machine.
+- **Fully offline.** The app makes no network requests on its own. It does
+  not check for updates in the background, does not fetch anything, does not
+  reach out. The only network action possible is one you initiate yourself:
+  the "Check for updates" button opens the releases page in your browser.
+- **Highest performance, smallest footprint.** A single self-contained
+  binary with no runtime dependencies and no installer. The daemon sits
+  idle in the low megabytes of RAM and uses a negligible slice of CPU, so it
+  can run all day, every day, and never be noticed — until it quietly does
+  exactly what you asked, the moment you asked.
+
+Software should be a tool you own outright: local, private, lean, and
+boring in the best possible way.
+
 ## Build from source
 
 Requirements: Windows 10/11, a Rust toolchain (stable, MSVC target).
