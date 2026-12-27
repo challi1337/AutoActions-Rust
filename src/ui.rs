@@ -3,8 +3,8 @@
 //! Dark grey theme. The daemon itself is not embedded here.
 
 use eframe::egui::{
-    self, Color32, ComboBox, Context, DragValue, RichText, TextEdit, Ui, ViewportBuilder, Visuals,
-    Widget,
+    self, Color32, ComboBox, Context, DragValue, RichText, TextEdit, Ui, ViewportBuilder,
+    ViewportCommand, Visuals, Widget,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -108,6 +108,8 @@ struct App {
     /// Reaction-speed dropdown selection per widget key ("global",
     /// "profile", "app:<row>"): (dropdown index, custom ms). Persists
     /// across frames so Custom stays visible until a preset is picked.
+    /// Unsaved-changes confirmation dialog is open (close was cancelled).
+    confirm_close: bool,
     interval_modes: std::collections::HashMap<String, (usize, u32)>,
 }
 
@@ -854,6 +856,7 @@ impl App {
             audio_playback: Vec::new(),
             audio_record: Vec::new(),
             audio_loaded: false,
+            confirm_close: false,
             interval_modes: std::collections::HashMap::new(),
         };
         app.refresh_running();
@@ -1423,6 +1426,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Closing with unsaved changes asks first instead of discarding.
+        if !self.dirty {
+            self.confirm_close = false;
+        } else if ctx.input(|i| i.viewport().close_requested()) && !self.confirm_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1514,6 +1524,32 @@ impl eframe::App for App {
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
                 ui.label(&self.status);
             });
+        }
+        if self.confirm_close {
+            egui::Window::new("Unsaved changes")
+                .id(egui::Id::new("confirm_close"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("You have unsaved changes. Save before closing?");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            self.save();
+                            self.confirm_close = false;
+                            if !self.dirty {
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        }
+                        if ui.button("Don't save").clicked() {
+                            self.confirm_close = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_close = false;
+                        }
+                    });
+                });
         }
     }
 }
